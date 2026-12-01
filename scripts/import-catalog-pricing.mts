@@ -57,7 +57,19 @@ function supabaseUrl(): string {
   throw new Error('Set SUPABASE_URL (or run from the repo root so app/.env can be read).');
 }
 
-const KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
+// Trim: Get-Clipboard can carry a trailing newline or spaces.
+const KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim();
+// Legacy service_role keys are JWTs ("eyJ…") and go in both headers. The newer
+// secret keys ("sb_secret_…") are not JWTs: send them as `apikey` only and the
+// gateway authorizes the request as service_role.
+const KEY_IS_JWT = KEY.startsWith('eyJ');
+if (KEY && !KEY_IS_JWT && !KEY.startsWith('sb_secret_')) {
+  console.error(
+    `SUPABASE_SERVICE_ROLE_KEY starts with "${KEY.slice(0, 12)}…", which is not a service-role or secret key. ` +
+    'Copy the service_role key (Legacy API keys tab) or a Secret key (sb_secret_…), not the anon/publishable key.',
+  );
+  process.exit(1);
+}
 if (!DRY_RUN && !KEY) {
   console.error('SUPABASE_SERVICE_ROLE_KEY is not set. Copy the service-role key, then:\n  $env:SUPABASE_SERVICE_ROLE_KEY = Get-Clipboard');
   process.exit(1);
@@ -123,9 +135,9 @@ const BASE = supabaseUrl();
 async function rest(method: string, path: string, body?: unknown, prefer?: string): Promise<unknown> {
   const headers: Record<string, string> = {
     apikey: KEY,
-    Authorization: `Bearer ${KEY}`,
     'Content-Type': 'application/json',
   };
+  if (KEY_IS_JWT) headers.Authorization = `Bearer ${KEY}`;
   if (prefer) headers.Prefer = prefer;
   for (let attempt = 1; ; attempt++) {
     let res: Response;
@@ -143,6 +155,12 @@ async function rest(method: string, path: string, body?: unknown, prefer?: strin
       return text ? JSON.parse(text) : null;
     }
     const detail = await res.text();
+    if (res.status === 401) {
+      throw new Error(
+        `401 from ${new URL(BASE).host}: the key was rejected. Check it is the service_role / secret key ` +
+        `for THIS project (Settings → API Keys on the project whose URL is ${BASE}). Detail: ${detail}`,
+      );
+    }
     if (res.status >= 500 && attempt < 5) {
       await new Promise((r) => setTimeout(r, 1000 * attempt));
       continue;
@@ -238,13 +256,52 @@ if (KEY) {
   console.log('No SUPABASE_SERVICE_ROLE_KEY — skipping the live-catalog match (dry run only).');
 }
 
-const matched = [...catByKey.keys()].filter((k) => existingByKey.has(k)).length;
-const notInExport = [...existingByKey.entries()].filter(([k]) => !catByKey.has(k)).map(([, e]) => `${e.manufacturer}\t${e.model_number}`);
+// Manufacturer names the live catalog uses that the export's Aliases column
+// doesn't list. Keyed by the export's manufacturer name (lower-case).
+const EXTRA_ALIASES: Record<string, string[]> = {
+  'crestron electronics': ['Crestron'],
+  'jbl': ['JBL Commercial'],
+};
+
+// Resolve each export row to an existing catalog row (export key → existing row).
+// Pass 1: exact manufacturer + model. Pass 2: the export's Aliases (plus
+// EXTRA_ALIASES) + model, so "Kramer Electronics VS-44" finds an existing
+// "KRAMER VS-44" instead of creating a duplicate. An existing row is claimed once.
+const matchByKey = new Map<string, Existing>();
+const claimed = new Set<string>();
+for (const k of catByKey.keys()) {
+  const e = existingByKey.get(k);
+  if (e) { matchByKey.set(k, e); claimed.add(e.id); }
+}
+const aliasMatches = new Map<string, number>(); // "DB name → export name" → count
+for (const [k, r] of catByKey) {
+  if (matchByKey.has(k)) continue;
+  const names = [
+    ...s(r['Aliases']).split(';'),
+    ...(EXTRA_ALIASES[s(r['Manufacturer']).toLowerCase()] ?? []),
+  ].map((n) => n.trim()).filter(Boolean);
+  for (const name of names) {
+    const e = existingByKey.get(keyOf(name, r['Model']));
+    if (e && !claimed.has(e.id)) {
+      matchByKey.set(k, e);
+      claimed.add(e.id);
+      const label = `${e.manufacturer} → ${s(r['Manufacturer'])}`;
+      aliasMatches.set(label, (aliasMatches.get(label) ?? 0) + 1);
+      break;
+    }
+  }
+}
+
+const matched = matchByKey.size;
+const aliasMatched = [...aliasMatches.values()].reduce((a, b) => a + b, 0);
+const notInExport = [...existingByKey.values()].filter((e) => !claimed.has(e.id)).map((e) => `${e.manufacturer}\t${e.model_number}`);
 console.log(
-  `Match: ${matched.toLocaleString()} existing products updated · ${(catByKey.size - matched).toLocaleString()} new · ` +
+  `Match: ${matched.toLocaleString()} existing products updated (${aliasMatched.toLocaleString()} via manufacturer alias) · ` +
+  `${(catByKey.size - matched).toLocaleString()} new · ` +
   `${notInExport.length.toLocaleString()} catalog products not in the export (left as-is) · ` +
   `${existingDupes.length} case-duplicate rows already in the catalog`,
 );
+for (const [label, n] of [...aliasMatches.entries()].sort((a, b) => b[1] - a[1])) console.log(`  alias ${label}: ${n}`);
 
 // ─── 4. Build catalog records ────────────────────────────────────────────────
 
@@ -252,7 +309,7 @@ const today = new Date().toISOString().slice(0, 10);
 const nowIso = new Date().toISOString();
 
 function catalogRecord(k: string, r: Record<string, string>) {
-  const e = existingByKey.get(k);
+  const e = matchByKey.get(k);
   const vendors = vendorsByKey.get(k) ?? [];
   const pref = vendors.find((v) => s(v['Preferred']).toUpperCase() === 'Y') ?? vendors[0];
   const short = s(r['Short Description']);
@@ -298,7 +355,21 @@ function catalogRecord(k: string, r: Record<string, string>) {
   };
 }
 
-const catalogRecords = [...catByKey.entries()].map(([k, r]) => ({ k, rec: catalogRecord(k, r) }));
+// Records are written under the existing spelling when matched by alias, so map
+// the written key back to the export key (used to attach vendor rows). Two
+// export rows must never land on the same written key in one upsert.
+const exportKeyByWrittenKey = new Map<string, string>();
+const catalogRecords: { k: string; rec: ReturnType<typeof catalogRecord> }[] = [];
+for (const [k, r] of catByKey) {
+  const rec = catalogRecord(k, r);
+  const wk = keyOf(rec.manufacturer, rec.model_number);
+  if (exportKeyByWrittenKey.has(wk)) {
+    problems.push(`${r['Manufacturer']} ${r['Model']}: resolves to the same catalog row as another export row; skipped`);
+    continue;
+  }
+  exportKeyByWrittenKey.set(wk, k);
+  catalogRecords.push({ k, rec });
+}
 
 // ─── 5. Write ─────────────────────────────────────────────────────────────────
 
@@ -306,7 +377,8 @@ const report: string[] = [
   `Catalog + vendor pricing import — ${nowIso}${DRY_RUN ? ' (DRY RUN)' : ''}`,
   `Catalog file: ${CATALOG_CSV} (${catRows.length} rows)`,
   `Vendor file:  ${VENDOR_CSV} (${venRows.length} rows)`,
-  `Existing products matched: ${matched}`,
+  `Existing products matched: ${matched} (${aliasMatched} via manufacturer alias; existing spelling kept)`,
+  ...[...aliasMatches.entries()].sort((a, b) => b[1] - a[1]).map(([label, n]) => `  ${label}: ${n}`),
   `New products: ${catByKey.size - matched}`,
   `Validation problems: ${problems.length}`,
   ...problems.map((p) => '  ' + p),
@@ -331,7 +403,10 @@ for (let i = 0; i < catalogRecords.length; i += BATCH) {
     slice.map((x) => x.rec),
     'resolution=merge-duplicates,return=representation',
   )) as { id: string; manufacturer: string; model_number: string }[];
-  for (const row of returned) idByKey.set(keyOf(row.manufacturer, row.model_number), row.id);
+  for (const row of returned) {
+    const k = exportKeyByWrittenKey.get(keyOf(row.manufacturer, row.model_number));
+    if (k) idByKey.set(k, row.id);
+  }
   process.stdout.write(`\rproduct_catalog: ${Math.min(i + BATCH, catalogRecords.length).toLocaleString()} / ${catalogRecords.length.toLocaleString()}`);
 }
 process.stdout.write('\n');
