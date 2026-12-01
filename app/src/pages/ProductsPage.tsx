@@ -4,10 +4,10 @@
 // repository's list+preview layout especially) that benefits from owning the
 // full viewport when active.
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen, Upload, Database, Loader2, Plus, Search,
-  ChevronLeft, ChevronRight, PackageSearch, AlertTriangle,
+  ChevronLeft, ChevronRight, ChevronDown, PackageSearch, AlertTriangle,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
@@ -159,6 +159,23 @@ interface CatalogRow {
   unit_of_measure: string;
   category: string;
   price_date: string | null;
+  preferred_vendor?: string | null;
+  vendor_count?: number | null;
+}
+
+// One vendor's price for a product (product_vendor_pricing).
+interface VendorPriceRow {
+  vendor: string;
+  vendor_type: string | null;
+  dealer_cost: number | null;
+  promo_cost: number | null;
+  effective_cost: number | null;
+  msrp: number | null;
+  map_price: number | null;
+  uom: string | null;
+  price_date: string | null;
+  is_preferred: boolean;
+  vendor_part_number: string | null;
 }
 
 const CATALOG_PAGE_SIZE = 50;
@@ -175,6 +192,86 @@ const fmtMoney = (n: number | null) =>
     ? `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
     : '—';
 
+// Every vendor's price for one product, cheapest effective cost first.
+// Fetched on expand so browsing the catalog doesn't pull vendor rows.
+function VendorPricingTable({ productId }: { productId: string }) {
+  const [rows, setRows] = useState<VendorPriceRow[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    supabase
+      .from('product_vendor_pricing')
+      .select('vendor, vendor_type, dealer_cost, promo_cost, effective_cost, msrp, map_price, uom, price_date, is_preferred, vendor_part_number')
+      .eq('product_id', productId)
+      .order('effective_cost', { ascending: true, nullsFirst: false })
+      .then(({ data, error: err }) => {
+        if (cancelled) return;
+        if (err) setError(err.message);
+        else setRows((data as VendorPriceRow[]) ?? []);
+      });
+    return () => { cancelled = true; };
+  }, [productId]);
+
+  if (error) return <p className="text-xs text-red-600">Couldn't load vendor pricing: {error}</p>;
+  if (!rows) return <Loader2 size={16} className="animate-spin text-navy" />;
+  if (rows.length === 0) return <p className="text-xs text-text-secondary">No per-vendor pricing on file for this product.</p>;
+
+  const lowest = rows.find(r => r.effective_cost !== null)?.effective_cost ?? null;
+  const th = 'px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-text-secondary';
+
+  return (
+    <table className="text-xs w-auto">
+      <thead>
+        <tr className="text-left">
+          <th className={th}>Vendor</th>
+          <th className={th}>Type</th>
+          <th className={`${th} text-right`}>Dealer Cost</th>
+          <th className={`${th} text-right`}>Promo</th>
+          <th className={`${th} text-right`}>MSRP</th>
+          <th className={`${th} text-right`}>MAP</th>
+          <th className={th}>UOM</th>
+          <th className={th}>Vendor Part #</th>
+          <th className={th}>Price Date</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map(v => {
+          const isLowest = lowest !== null && v.effective_cost === lowest;
+          return (
+            <tr key={v.vendor}>
+              <td className="px-2 py-1 font-medium text-text-primary whitespace-nowrap">
+                {v.vendor}
+                {v.is_preferred && (
+                  <span className="ml-1.5 text-[10px] font-semibold text-navy bg-navy/10 rounded px-1 py-0.5">Preferred</span>
+                )}
+                {isLowest && (
+                  <span className="ml-1.5 text-[10px] font-semibold text-green-700 bg-green-50 rounded px-1 py-0.5">Lowest</span>
+                )}
+              </td>
+              <td className="px-2 py-1 text-text-secondary">{v.vendor_type || '—'}</td>
+              <td className="px-2 py-1 text-right">{fmtMoney(v.dealer_cost)}</td>
+              <td className="px-2 py-1 text-right">
+                {v.promo_cost !== null ? <span className="font-semibold text-orange">{fmtMoney(v.promo_cost)}</span> : '—'}
+              </td>
+              <td className="px-2 py-1 text-right">{fmtMoney(v.msrp)}</td>
+              <td className="px-2 py-1 text-right">{fmtMoney(v.map_price)}</td>
+              <td className="px-2 py-1 text-text-secondary">{v.uom || '—'}</td>
+              <td className="px-2 py-1 font-mono text-text-secondary">{v.vendor_part_number || '—'}</td>
+              <td className="px-2 py-1 whitespace-nowrap">
+                <span className="flex items-center gap-1.5 text-text-secondary">
+                  {v.price_date ? new Date(v.price_date + 'T00:00:00').toLocaleDateString() : '—'}
+                  {catalogIsStale(v.price_date) && <AlertTriangle size={12} className="text-amber-500" />}
+                </span>
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
 function CatalogBrowser() {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -182,6 +279,7 @@ function CatalogBrowser() {
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
 
   // Debounce search input
@@ -199,7 +297,7 @@ function CatalogBrowser() {
     if (!isSupabaseConfigured()) return;
     setLoading(true);
 
-    const COLS = 'id, manufacturer, model_number, description, cost, list_price, unit_of_measure, category, price_date';
+    const COLS = 'id, manufacturer, model_number, description, cost, list_price, unit_of_measure, category, price_date, preferred_vendor, vendor_count';
     const term = debouncedSearch.trim();
     const from = page * CATALOG_PAGE_SIZE;
     const to = from + CATALOG_PAGE_SIZE - 1;
@@ -290,13 +388,30 @@ function CatalogBrowser() {
                     <th className="px-3 py-2 text-xs font-semibold uppercase tracking-wider text-right">MSRP</th>
                     <th className="px-3 py-2 text-xs font-semibold uppercase tracking-wider">UOM</th>
                     <th className="px-3 py-2 text-xs font-semibold uppercase tracking-wider">Category</th>
+                    <th className="px-3 py-2 text-xs font-semibold uppercase tracking-wider">Vendor</th>
                     <th className="px-3 py-2 text-xs font-semibold uppercase tracking-wider">Price Date</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {rows.map((row, idx) => (
-                    <tr key={row.id} className={idx % 2 === 1 ? 'bg-surface/30' : ''}>
-                      <td className="px-3 py-2 font-medium text-text-primary whitespace-nowrap">{row.manufacturer}</td>
+                    <Fragment key={row.id}>
+                    <tr
+                      onClick={() => setExpandedId(id => (id === row.id ? null : row.id))}
+                      className={[
+                        'cursor-pointer hover:bg-surface/60',
+                        expandedId === row.id ? 'bg-surface/60' : idx % 2 === 1 ? 'bg-surface/30' : '',
+                      ].join(' ')}
+                      title="Show pricing from every vendor"
+                    >
+                      <td className="px-3 py-2 font-medium text-text-primary whitespace-nowrap">
+                        <span className="flex items-center gap-1">
+                          <ChevronDown
+                            size={12}
+                            className={`text-text-secondary transition-transform ${expandedId === row.id ? '' : '-rotate-90'}`}
+                          />
+                          {row.manufacturer}
+                        </span>
+                      </td>
                       <td className="px-3 py-2 font-mono text-xs text-text-secondary whitespace-nowrap">{row.model_number}</td>
                       <td className="px-3 py-2 text-text-secondary max-w-[260px] truncate" title={row.description}>
                         {row.description || '—'}
@@ -305,6 +420,14 @@ function CatalogBrowser() {
                       <td className="px-3 py-2 text-right text-text-primary whitespace-nowrap">{fmtMoney(row.list_price)}</td>
                       <td className="px-3 py-2 text-text-secondary whitespace-nowrap">{row.unit_of_measure || '—'}</td>
                       <td className="px-3 py-2 text-text-secondary whitespace-nowrap">{row.category || '—'}</td>
+                      <td className="px-3 py-2 text-text-secondary whitespace-nowrap">
+                        {row.preferred_vendor || '—'}
+                        {(row.vendor_count ?? 0) > 1 && (
+                          <span className="ml-1 text-[10px] font-semibold text-navy bg-navy/10 rounded px-1 py-0.5">
+                            +{(row.vendor_count ?? 0) - 1}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-3 py-2 whitespace-nowrap">
                         <span className="flex items-center gap-1.5">
                           <span className="text-text-secondary">
@@ -320,6 +443,14 @@ function CatalogBrowser() {
                         </span>
                       </td>
                     </tr>
+                    {expandedId === row.id && (
+                      <tr className="bg-surface/40">
+                        <td colSpan={9} className="px-6 py-3">
+                          <VendorPricingTable productId={row.id} />
+                        </td>
+                      </tr>
+                    )}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>

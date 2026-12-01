@@ -210,7 +210,10 @@ export function registerTools(server: ToolRegistrar, supa: SupabaseClient, userI
     'search_catalog',
     {
       title: 'Search product catalog',
-      description: 'Full-text search the shared product catalog by manufacturer, model number, or description.',
+      description:
+        'Full-text search the shared product catalog by manufacturer, model number, part number, ' +
+        'manufacturer alias, or description. Returns the preferred (cheapest) vendor cost only — for ' +
+        '"what is the price of X" questions use get_product_pricing, which returns every vendor\'s price.',
       inputSchema: {
         query: z.string().describe('Search terms, e.g. "Shure ceiling microphone"'),
         limit: z.number().int().min(1).max(100).optional().describe('Max rows (default 25)'),
@@ -224,6 +227,62 @@ export function registerTools(server: ToolRegistrar, supa: SupabaseClient, userI
         page_to: n - 1,
       });
       return error ? fail(error.message) : ok(data);
+    },
+  );
+
+  server.registerTool(
+    'get_product_pricing',
+    {
+      title: 'Get product pricing from every vendor',
+      description:
+        'Answer "what is the price for X": finds the product(s) in the catalog and returns ALL vendor ' +
+        'pricing for each — every distributor/direct vendor we priced it from, with dealer cost, promo ' +
+        'cost, MSRP, MAP, UOM and price date — plus the preferred vendor and the lowest available cost ' +
+        '(which can be an alternate vendor\'s promo). Report every vendor\'s price to the user, not just ' +
+        'the cheapest, and mention promo pricing and any price older than 90 days. Exact model/part ' +
+        'number matches are returned first.',
+      inputSchema: {
+        query: z.string().describe('Model number, part number, or product description, e.g. "MXA920" or "Q-SYS Core 110f"'),
+        manufacturer: z.string().optional().describe('Narrow to a manufacturer, e.g. "Shure"'),
+        limit: z.number().int().min(1).max(20).optional().describe('Max products (default 5)'),
+      },
+    },
+    async ({ query, manufacturer, limit }) => {
+      const n = limit ?? 5;
+      const term = [manufacturer, query].filter(Boolean).join(' ').trim();
+      if (!term) return fail('Give a model number, part number, or description to look up.');
+
+      const { data: products, error } = await supa.rpc('search_catalog', {
+        search_term: term,
+        page_from: 0,
+        page_to: n - 1,
+      });
+      if (error) return fail(error.message);
+      const rows = (products ?? []) as CatalogHit[];
+      if (rows.length === 0) return ok({ query: term, total_matches: 0, products: [] });
+
+      const { data: pricing, error: pErr } = await supa
+        .from('product_vendor_pricing')
+        .select(
+          'product_id, vendor, vendor_type, vendor_part_number, vendor_sku, dealer_cost, promo_cost, ' +
+          'effective_cost, msrp, map_price, uom, price_date, is_preferred, price_rank, delta_vs_preferred, ' +
+          'delta_vs_preferred_pct',
+        )
+        .in('product_id', rows.map((r) => r.id));
+      if (pErr) return fail(pErr.message);
+
+      const byProduct = new Map<string, VendorPrice[]>();
+      for (const v of (pricing ?? []) as unknown as VendorPrice[]) {
+        const list = byProduct.get(v.product_id) ?? [];
+        list.push(v);
+        byProduct.set(v.product_id, list);
+      }
+
+      return ok({
+        query: term,
+        total_matches: Number(rows[0].total_count ?? rows.length),
+        products: rows.map((p) => shapeProductPricing(p, byProduct.get(p.id) ?? [])),
+      });
     },
   );
 
@@ -315,4 +374,122 @@ export function registerTools(server: ToolRegistrar, supa: SupabaseClient, userI
       return ok(data);
     },
   );
+}
+
+// ── Product pricing helpers ──────────────────────────────────────────────────
+
+type CatalogHit = {
+  id: string;
+  manufacturer: string;
+  model_number: string;
+  part_number: string | null;
+  description: string;
+  cost: number | null;
+  list_price: number | null;
+  map_price: number | null;
+  unit_price: number | null;
+  unit_of_measure: string | null;
+  category: string | null;
+  price_date: string | null;
+  preferred_vendor: string | null;
+  priced_from: string | null;
+  vendor_count: number | null;
+  total_count: number | string;
+};
+
+type VendorPrice = {
+  product_id: string;
+  vendor: string;
+  vendor_type: string | null;
+  vendor_part_number: string | null;
+  vendor_sku: string | null;
+  dealer_cost: number | null;
+  promo_cost: number | null;
+  effective_cost: number | null;
+  msrp: number | null;
+  map_price: number | null;
+  uom: string | null;
+  price_date: string | null;
+  is_preferred: boolean;
+  price_rank: number | null;
+  delta_vs_preferred: number | null;
+  delta_vs_preferred_pct: number | null;
+};
+
+const PRICE_STALE_DAYS = 90;
+
+function daysSince(isoDate: string | null): number | null {
+  if (!isoDate) return null;
+  const t = Date.parse(isoDate + 'T00:00:00Z');
+  return Number.isNaN(t) ? null : Math.floor((Date.now() - t) / 86_400_000);
+}
+
+const money = (n: number | null) => (n === null || n === undefined ? 'n/a' : `$${Number(n).toFixed(2)}`);
+
+/** One product with every vendor's price, cheapest effective cost first. */
+function shapeProductPricing(p: CatalogHit, vendors: VendorPrice[]) {
+  const sorted = [...vendors].sort(
+    (a, b) =>
+      (a.effective_cost ?? Infinity) - (b.effective_cost ?? Infinity) ||
+      (a.price_rank ?? 99) - (b.price_rank ?? 99),
+  );
+  const preferred = vendors.find((v) => v.is_preferred) ?? null;
+  const lowest = sorted.find((v) => v.effective_cost !== null) ?? null;
+  const isPromo = (v: VendorPrice) =>
+    v.promo_cost !== null && v.dealer_cost !== null && Number(v.promo_cost) < Number(v.dealer_cost);
+
+  const notes: string[] = [];
+  if (vendors.length === 0) notes.push('No per-vendor pricing on file; catalog cost only.');
+  for (const v of sorted) {
+    if (isPromo(v)) notes.push(`${v.vendor} has promo pricing: ${money(v.promo_cost)} (dealer ${money(v.dealer_cost)}).`);
+    const age = daysSince(v.price_date);
+    if (age !== null && age > PRICE_STALE_DAYS) {
+      notes.push(`${v.vendor} price is ${age} days old (${v.price_date}); confirm before quoting.`);
+    }
+  }
+  if (lowest && preferred && lowest.vendor !== preferred.vendor) {
+    notes.push(
+      `Lowest available is ${lowest.vendor} at ${money(lowest.effective_cost)}${isPromo(lowest) ? ' (promo)' : ''}, ` +
+        `below the preferred vendor ${preferred.vendor} at ${money(preferred.effective_cost)}.`,
+    );
+  }
+
+  return {
+    manufacturer: p.manufacturer,
+    model_number: p.model_number,
+    part_number: p.part_number,
+    description: p.description,
+    category: p.category,
+    uom: p.unit_of_measure,
+    msrp: p.list_price,
+    map: p.map_price,
+    catalog_unit_cost: p.cost,
+    catalog_sell_price: p.unit_price,
+    preferred_vendor: p.preferred_vendor,
+    priced_from: p.priced_from,
+    lowest_available: lowest && {
+      vendor: lowest.vendor,
+      cost: lowest.effective_cost,
+      is_promo: isPromo(lowest),
+      price_date: lowest.price_date,
+    },
+    vendor_pricing: sorted.map((v) => ({
+      vendor: v.vendor,
+      vendor_type: v.vendor_type,
+      preferred: v.is_preferred,
+      dealer_cost: v.dealer_cost,
+      promo_cost: v.promo_cost,
+      effective_cost: v.effective_cost,
+      msrp: v.msrp,
+      map: v.map_price,
+      uom: v.uom,
+      price_date: v.price_date,
+      price_age_days: daysSince(v.price_date),
+      delta_vs_preferred: v.delta_vs_preferred,
+      delta_vs_preferred_pct: v.delta_vs_preferred_pct,
+      vendor_part_number: v.vendor_part_number,
+      vendor_sku: v.vendor_sku,
+    })),
+    notes,
+  };
 }

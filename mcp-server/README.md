@@ -220,6 +220,7 @@ token needs for the tool to appear (`src/oauth/scopes.ts`).
 | `list_purchasing` | Purchasing modules + items (status, PO #, dates) |
 | `list_milestones` | Schedule milestones |
 | `search_catalog` | Full-text product catalog search |
+| `get_product_pricing` | Every vendor's pricing for a product (dealer, promo, MSRP, MAP, price date), preferred + lowest available |
 | `search_vendor_contacts` | Vendor / distributor / rep directory |
 | `search_cutsheet_repository` | Approved cutsheet repository search (mfr / model / free text) |
 | `list_project_files` | Project document repository index (SharePoint-backed; filter by category / search) |

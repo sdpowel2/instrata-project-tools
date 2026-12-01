@@ -38,6 +38,7 @@ export const TOOL_SCOPES: Record<string, ToolScope> = {
   list_purchasing: 'mcp:read',
   list_milestones: 'mcp:read',
   search_catalog: 'mcp:read',
+  get_product_pricing: 'mcp:read',
   search_vendor_contacts: 'mcp:read',
   list_project_files: 'mcp:read',
   get_project_file: 'mcp:read',
