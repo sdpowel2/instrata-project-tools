@@ -177,6 +177,22 @@ console.log(`Reading ${VENDOR_CSV}`);
 const venRows = parseCsv(readFileSync(VENDOR_CSV, 'utf8'));
 console.log(`Parsed ${catRows.length.toLocaleString()} products, ${venRows.length.toLocaleString()} vendor price rows`);
 
+// Excel prefixes numeric-looking text with an apostrophe to keep it as text
+// ('01073, '757120010739). Strip it from identifier columns so "'01073" matches
+// the existing "01073" row and part numbers read cleanly. Descriptions are left alone.
+const ID_COLUMNS = ['Model', 'Part Number', 'Vendor Part Number', 'Vendor SKU'];
+let apostrophesStripped = 0;
+for (const r of [...catRows, ...venRows]) {
+  for (const col of ID_COLUMNS) {
+    const v = r[col];
+    if (v !== undefined && v.trimStart().startsWith("'")) {
+      r[col] = v.trimStart().slice(1);
+      apostrophesStripped++;
+    }
+  }
+}
+if (apostrophesStripped) console.log(`Stripped a leading Excel apostrophe from ${apostrophesStripped.toLocaleString()} model/part/SKU values`);
+
 // ─── 2. Validate ──────────────────────────────────────────────────────────────
 
 const problems: string[] = [];

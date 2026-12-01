@@ -65,3 +65,20 @@ union all
 --   delete from public.product_catalog where id in (select id from dupes) returning 1
 -- )
 -- select count(*) as deleted_rows from deleted;
+
+-- ── Step 3: old "Crestron" rows the export doesn't carry at all ─────────────
+-- After step 2, the remaining "Crestron" rows (~381, e.g. ADPT-USB-ENET,
+-- AM-3200) are products Crestron's 2026-11 price list no longer includes.
+-- Decision (2026-12-01): delete them. Only rows the import never touched.
+--
+-- Preview:
+-- select count(*) from public.product_catalog
+-- where lower(trim(manufacturer)) = 'crestron' and pricing_updated_at is null;
+--
+-- Delete:
+-- with deleted as (
+--   delete from public.product_catalog
+--   where lower(trim(manufacturer)) = 'crestron' and pricing_updated_at is null
+--   returning 1
+-- )
+-- select count(*) as deleted_rows from deleted;
