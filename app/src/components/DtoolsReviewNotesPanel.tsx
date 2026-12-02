@@ -8,15 +8,21 @@
  *   • press "Please Confirm Price" on any line → note asking the IC to send the
  *     quote / registration (custom DVLED, suspiciously low vendor pricing, …)
  *   • send the notes to the SI Review Notes field (CF14). Cost/price never change.
+ *
+ * "Run check" streams real progress (D-Tools fetch → catalog match → check),
+ * then opens a walkthrough of the lines the catalog can't price. "Export PDF"
+ * saves a branded record of the run (utils/exportCatalogCheckPDF.ts).
  */
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, HelpCircle, Loader2, RefreshCw, Send, Tag, X,
+  AlertCircle, CheckCircle2, Circle, Download, HelpCircle, ListChecks, Loader2, RefreshCw, Send, Tag, X,
 } from 'lucide-react';
 import {
-  previewReviewNotes, sendReviewNotes, reviewNotesStatus, saveReviewLineInput, deleteReviewLineInput,
-  type ReviewLine, type ReviewNotePush, type ReviewNotesResult, type ReviewNoteRule,
+  previewReviewNotesWithProgress, sendReviewNotes, reviewNotesStatus, saveReviewLineInput, deleteReviewLineInput,
+  isOutstanding, type ReviewLine, type ReviewNotePush, type ReviewNotesResult, type ReviewNoteRule, type ReviewStage, type ReviewStageEvent,
 } from '../lib/dtools/reviewNotes';
+import { CatalogCheckWalkthrough } from './CatalogCheckWalkthrough';
+import { exportCatalogCheckPDF } from '../utils/exportCatalogCheckPDF';
 
 const RULE_CHIP: Record<ReviewNoteRule, { label: string; cls: string }> = {
   CHEAPER_SOURCE:      { label: 'Cheaper source',        cls: 'bg-amber-100 text-amber-800' },
@@ -41,11 +47,13 @@ const todayIso = () => {
 const needsAttention = (l: ReviewLine) => !!l.note || (!l.inCatalog && !l.skipped);
 
 export function DtoolsReviewNotesPanel({
-  projectId, linked, isAdmin,
+  projectId, linked, isAdmin, projectNumber, projectName,
 }: {
   projectId: string;
   linked: boolean;
   isAdmin: boolean;
+  projectNumber?: string;   // PDF fallback when the function doesn't send meta
+  projectName?: string;
 }) {
   const [result, setResult] = useState<ReviewNotesResult | null>(null);
   const [running, setRunning] = useState(false);
@@ -54,18 +62,45 @@ export function DtoolsReviewNotesPanel({
   const [sending, setSending] = useState(false);
   const [push, setPush] = useState<ReviewNotePush | null>(null);
   const [sendMsg, setSendMsg] = useState<string | null>(null);
+  const [progress, setProgress] = useState<Partial<Record<ReviewStage, ReviewStageEvent>>>({});
+  const [walkItems, setWalkItems] = useState<ReviewLine[] | null>(null);
+  const [exporting, setExporting] = useState(false);
+  const runSeq = useRef(0);
 
-  const run = useCallback(async () => {
+  /** Dry run with live progress. `walkthrough` opens the pricing walkthrough after. */
+  const run = useCallback(async (opts: { walkthrough?: boolean } = {}) => {
+    const seq = ++runSeq.current;
     setRunning(true);
     setError(null);
+    setProgress({});
     try {
-      setResult(await previewReviewNotes(projectId));
+      const r = await previewReviewNotesWithProgress(projectId, (e) => {
+        if (seq === runSeq.current) setProgress((p) => ({ ...p, [e.stage]: e }));
+      });
+      if (seq !== runSeq.current) return; // a newer run superseded this one
+      setResult(r);
+      if (opts.walkthrough && isAdmin) {
+        const todo = (r.lines ?? []).filter(isOutstanding);
+        if (todo.length) setWalkItems(todo);
+      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (seq === runSeq.current) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRunning(false);
+      if (seq === runSeq.current) setRunning(false);
     }
-  }, [projectId]);
+  }, [projectId, isAdmin]);
+
+  const exportPdf = async () => {
+    if (!result) return;
+    setExporting(true);
+    try {
+      await exportCatalogCheckPDF(result, { projectNumber, projectName });
+    } catch (e) {
+      setError(`PDF export failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setExporting(false);
+    }
+  };
 
   const refreshStatus = useCallback(async () => {
     try {
@@ -80,7 +115,7 @@ export function DtoolsReviewNotesPanel({
     refreshStatus();
   }, [linked, run, refreshStatus]);
 
-  const lines = result?.lines ?? [];
+  const lines = useMemo(() => result?.lines ?? [], [result]);
   const shown = useMemo(
     () => (filter === 'attention' ? lines.filter(needsAttention) : lines),
     [lines, filter],
@@ -89,6 +124,7 @@ export function DtoolsReviewNotesPanel({
   const pendingWrites = (s?.notesToSet ?? 0) + (s?.notesToClear ?? 0);
   const confirmCount = lines.filter((l) => l.rule === 'CONFIRM_PRICE').length;
   const unpricedCount = lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost).length;
+  const outstanding = useMemo(() => lines.filter(isOutstanding), [lines]);
 
   const send = async () => {
     if (!s) return;
@@ -138,13 +174,21 @@ export function DtoolsReviewNotesPanel({
             Review Notes column in SI (Custom Field {result?.field ?? 14}). Correct lines get no note; cost and price are never changed.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
           <button
-            onClick={run}
+            onClick={() => run({ walkthrough: true })}
             disabled={running || sending}
             className="flex items-center gap-1.5 text-sm px-3 py-2 border border-border rounded-lg hover:bg-surface disabled:opacity-50 transition-colors"
           >
             {running ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />} Run check
+          </button>
+          <button
+            onClick={exportPdf}
+            disabled={!result || running || exporting}
+            title="Branded PDF of every product line and what to change"
+            className="flex items-center gap-1.5 text-sm px-3 py-2 border border-border rounded-lg hover:bg-surface disabled:opacity-50 transition-colors"
+          >
+            {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export PDF
           </button>
           {isAdmin && (
             <button
@@ -178,6 +222,14 @@ export function DtoolsReviewNotesPanel({
           <Stat value={lines.filter((l) => l.note).length} label="with notes" color="text-amber-600" />
           <Stat value={confirmCount} label="confirm requests" color="text-purple-600" />
           <Stat value={unpricedCount} label="not in catalog, unpriced" color="text-slate-600" />
+          {isAdmin && outstanding.length > 0 && !running && (
+            <button
+              onClick={() => setWalkItems(outstanding)}
+              className="flex items-center gap-1.5 text-xs px-2.5 py-1 border border-blue-300 text-blue-700 rounded-lg hover:bg-blue-50 transition-colors"
+            >
+              <ListChecks size={12} /> Price {outstanding.length} item{outstanding.length === 1 ? '' : 's'} one at a time
+            </button>
+          )}
           {push && (
             <span className="ml-auto text-xs text-text-secondary flex items-center gap-2">
               Last send {new Date(push.created_at).toLocaleString()}:{' '}
@@ -193,13 +245,12 @@ export function DtoolsReviewNotesPanel({
         </div>
       )}
 
+      {/* Progress */}
+      {running && <CheckProgress progress={progress} compact={!!result} />}
+
       {/* Lines */}
       <div className="p-5">
-        {running && !result ? (
-          <div className="flex items-center gap-2 text-text-secondary py-6 justify-center text-sm">
-            <Loader2 size={16} className="animate-spin" /> Checking the D-Tools project against the catalog…
-          </div>
-        ) : result ? (
+        {running && !result ? null : result ? (
           <>
             <div className="flex items-center gap-1 mb-3">
               <FilterTab active={filter === 'attention'} onClick={() => setFilter('attention')}>
@@ -217,14 +268,89 @@ export function DtoolsReviewNotesPanel({
             ) : (
               <div className="space-y-2">
                 {shown.map((l) => (
-                  <LineCard key={l.siItemId} line={l} projectId={projectId} isAdmin={isAdmin} onChanged={run} />
+                  <LineCard key={l.siItemId} line={l} projectId={projectId} isAdmin={isAdmin} onChanged={() => run()} />
                 ))}
               </div>
             )}
           </>
         ) : null}
       </div>
+
+      <CatalogCheckWalkthrough
+        open={!!walkItems}
+        projectId={projectId}
+        items={walkItems ?? []}
+        onClose={(changed) => {
+          setWalkItems(null);
+          if (changed) run(); // pick up the new notes once, not after every item
+        }}
+      />
     </section>
+  );
+}
+
+// ─── Progress ────────────────────────────────────────────────────────────────
+
+const STAGES: { key: ReviewStage; label: string }[] = [
+  { key: 'dtools', label: 'Pull the project from D-Tools' },
+  { key: 'catalog', label: 'Match products to the catalog' },
+  { key: 'check', label: 'Check each line' },
+];
+
+function CheckProgress({
+  progress, compact,
+}: {
+  progress: Partial<Record<ReviewStage, ReviewStageEvent>>;
+  compact: boolean;
+}) {
+  // Elapsed timer so a slow D-Tools fetch still shows movement.
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    const t0 = Date.now();
+    const id = setInterval(() => setElapsed(Date.now() - t0), 200);
+    return () => clearInterval(id);
+  }, []);
+
+  const doneCount = STAGES.filter((s) => progress[s.key]?.status === 'done').length;
+  const active = STAGES.find((s) => progress[s.key]?.status === 'start');
+  // Each finished stage is a third; the running one creeps toward its share so the bar never sits still.
+  const share = 100 / STAGES.length;
+  const creep = active ? share * (1 - Math.exp(-elapsed / 4000)) * 0.9 : 0;
+  const pct = Math.min(100, doneCount * share + creep);
+  const current = active ? progress[active.key]?.detail : doneCount === 0 ? 'Starting…' : null;
+
+  return (
+    <div className={`mx-5 mt-4 rounded-lg border border-navy/10 bg-navy/[0.03] ${compact ? 'px-4 py-3' : 'px-5 py-5'}`}>
+      <div className="flex items-center justify-between text-xs mb-2">
+        <span className="font-medium text-navy flex items-center gap-1.5">
+          <Loader2 size={13} className="animate-spin" /> {current ?? 'Finishing up…'}
+        </span>
+        <span className="text-text-secondary tabular-nums">{(elapsed / 1000).toFixed(1)}s</span>
+      </div>
+      <div className="h-2 bg-white border border-border rounded-full overflow-hidden">
+        <div className="h-full bg-orange transition-all duration-300 ease-out" style={{ width: `${pct}%` }} />
+      </div>
+      {!compact && (
+        <ol className="mt-4 space-y-1.5">
+          {STAGES.map((s) => {
+            const e = progress[s.key];
+            return (
+              <li key={s.key} className="flex items-center gap-2 text-sm">
+                {e?.status === 'done' ? <CheckCircle2 size={15} className="text-green-600 shrink-0" />
+                  : e?.status === 'start' ? <Loader2 size={15} className="animate-spin text-navy shrink-0" />
+                    : <Circle size={15} className="text-border shrink-0" />}
+                <span className={e ? 'text-text-primary' : 'text-text-secondary'}>{s.label}</span>
+                {e?.status === 'done' && (
+                  <span className="text-xs text-text-secondary">
+                    {e.detail}{typeof e.ms === 'number' ? ` · ${(e.ms / 1000).toFixed(1)}s` : ''}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </div>
   );
 }
 

@@ -53,6 +53,12 @@ export interface ReviewLine {
   input: ReviewLineInput | null;
 }
 
+/** Lines the pricing walkthrough covers: not in catalog, checked, and not handled yet. */
+export const isOutstanding = (l: ReviewLine) =>
+  !l.inCatalog && !l.skipped
+  && (l.input?.reviewed_cost == null || l.input.reviewed_cost === '')
+  && !l.input?.confirm_requested;
+
 export interface ReviewNoteLine {
   siItemId: string;
   model: string;
@@ -85,6 +91,15 @@ export interface ReviewNotePush {
   created_at: string;
 }
 
+/** Who/what/when for a run (used by the page header and the PDF export). */
+export interface ReviewRunMeta {
+  projectNumber: string;
+  projectName: string;
+  dtoolsProjectName: string;
+  ranAt: string;   // ISO
+  ranBy: string;
+}
+
 export interface ReviewNotesResult {
   dryRun: boolean;
   sent?: boolean;
@@ -94,8 +109,19 @@ export interface ReviewNotesResult {
   notes: ReviewNoteLine[];
   conflicts?: string[];
   lines?: ReviewLine[];
+  meta?: ReviewRunMeta;
+  timings?: Record<string, number>;   // ms per stage + total
   messageId?: string;
   push?: ReviewNotePush;
+}
+
+/** Progress events from a streamed run. */
+export type ReviewStage = 'dtools' | 'catalog' | 'check' | 'send';
+export interface ReviewStageEvent {
+  stage: ReviewStage;
+  status: 'start' | 'done';
+  detail?: string;
+  ms?: number;
 }
 
 async function invoke<T>(body: Record<string, unknown>): Promise<T> {
@@ -111,6 +137,58 @@ async function invoke<T>(body: Record<string, unknown>): Promise<T> {
 
 export const previewReviewNotes = (projectId: string) =>
   invoke<ReviewNotesResult>({ projectId, action: 'run', send: false });
+
+/**
+ * Dry run with live progress: the function streams one NDJSON line per stage
+ * (D-Tools fetch, catalog match, check), then the result.
+ */
+export async function previewReviewNotesWithProgress(
+  projectId: string,
+  onStage: (e: ReviewStageEvent) => void,
+): Promise<ReviewNotesResult> {
+  const { data: { session } } = await supabase.auth.getSession();
+  if (!session) throw new Error('Not signed in');
+  const res = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/dtools-review-notes`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      apikey: import.meta.env.VITE_SUPABASE_ANON_KEY,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ projectId, action: 'run', send: false, stream: true }),
+  });
+  // Auth / membership failures come back as a plain JSON error before streaming starts.
+  if (!res.ok || !res.body || !(res.headers.get('Content-Type') ?? '').includes('ndjson')) {
+    const detail = await res.json().catch(() => null);
+    if (res.ok && detail && !detail.error) return detail as ReviewNotesResult; // older function: plain JSON
+    throw new Error(detail?.error ?? `Check failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  let result: ReviewNotesResult | null = null;
+  const handle = (line: string) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.type === 'stage') onStage(msg as ReviewStageEvent);
+    else if (msg.type === 'result') result = msg.data as ReviewNotesResult;
+    else if (msg.type === 'error') throw new Error(msg.error);
+  };
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    let nl: number;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      handle(buf.slice(0, nl));
+      buf = buf.slice(nl + 1);
+    }
+  }
+  handle(buf);
+  if (!result) throw new Error('The check ended without a result');
+  return result;
+}
 
 export const sendReviewNotes = (projectId: string) =>
   invoke<ReviewNotesResult>({ projectId, action: 'run', send: true });

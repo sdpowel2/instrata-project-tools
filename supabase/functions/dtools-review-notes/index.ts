@@ -12,9 +12,13 @@
 // Product Spec/dtools-price-pushback-feasibility.md).
 //
 // POST body:
-//   { projectId, action?: 'run' | 'status', send?: boolean }
+//   { projectId, action?: 'run' | 'status', send?: boolean, stream?: boolean }
 //   run (default): check + compute writes. send=true publishes them (admin only);
 //                  otherwise it's a dry run that returns what would be written.
+//                  stream=true answers with NDJSON instead of one JSON body:
+//                  {type:'stage', stage, status:'start'|'done', detail?, ms?} lines
+//                  as each step runs, then {type:'result', data} or {type:'error', error}.
+//                  Every run response carries `timings` (ms per stage).
 //   status:        refresh the latest push's D-Tools message status.
 
 import { serve } from 'https://deno.land/std@0.177.0/http/server.ts';
@@ -138,14 +142,179 @@ async function loadCatalog(supabase: SupabaseClient, items: DtoolsItem[]) {
   return { catalog, vendorPricing };
 }
 
+// ── Run: check the live project, compute writes, optionally send ────────────
+
+type Stage = 'dtools' | 'catalog' | 'check' | 'send';
+type StageEvent = { stage: Stage; status: 'start' | 'done'; detail?: string; ms?: number };
+interface RunContext {
+  supabase: SupabaseClient;
+  apiKey: string;
+  projectId: string;
+  send: boolean;
+  userId: string;
+  ranBy: string;
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+async function runCheck(
+  { supabase, apiKey, projectId, send, userId, ranBy }: RunContext,
+  emit: (e: StageEvent) => void,
+): Promise<{ status: number; body: unknown }> {
+  const reply = (body: unknown, status = 200) => ({ status, body });
+  const timings: Record<string, number> = {};
+  const t0 = Date.now();
+  let mark = t0;
+  const begin = (stage: Stage, detail?: string) => { mark = Date.now(); emit({ stage, status: 'start', detail }); };
+  const finish = (stage: Stage, detail?: string) => {
+    const ms = Date.now() - mark;
+    timings[stage] = ms;
+    emit({ stage, status: 'done', detail, ms });
+  };
+
+  const { data: project } = await supabase
+    .from('projects').select('id, number, name, dtools_project_id').eq('id', projectId).maybeSingle();
+  if (!project?.dtools_project_id) {
+    return reply({ error: 'Project is not linked to D-Tools yet — run a D-Tools sync first.' }, 400);
+  }
+
+  const { check: cfg, field } = await loadConfig(supabase);
+  if (send && field === null) {
+    return reply({ error: '"dtools_review_notes_field" in Settings must be a text custom field other than 1 (Priced From). The SI Review layout uses 14.' }, 400);
+  }
+  timings.setup = Date.now() - t0;
+
+  // Un-aggregated payload: the only shape where every row has its SIItemId.
+  begin('dtools', 'Pulling the project from D-Tools');
+  const raw = await dtools(apiKey, 'GET', `/Subscribe/Projects?id=${encodeURIComponent(project.dtools_project_id)}`);
+  const dtProject = raw?.Project ?? raw;
+  const items: DtoolsItem[] = dtProject?.Items ?? [];
+  const locations = new Map<string, string>();
+  for (const l of dtProject?.Locations ?? []) locations.set(l.Id, l.FullName || l.Name);
+  const productCount = items.filter((it) => Number(it.TypeId) === 1).length;
+  finish('dtools', `${plural(productCount, 'product line')} across ${plural(locations.size, 'location')}`);
+
+  begin('catalog', `Matching ${plural(productCount, 'product line')} to the catalog`);
+  const { catalog, vendorPricing } = await loadCatalog(supabase, items);
+  // Reviewer inputs from the Auto-Review page (reviewed prices, confirm requests).
+  const { data: inputRows, error: inputErr } = await supabase
+    .from('dtools_review_line_inputs')
+    .select('si_item_id, reviewed_cost, reviewed_source, reviewed_on, confirm_requested, confirm_reason, reviewer_name')
+    .eq('project_id', projectId);
+  if (inputErr) throw new Error(`Reviewer inputs: ${inputErr.message}`);
+  const inputs = (inputRows ?? []) as ReviewerInput[];
+  finish('catalog', `${plural(catalog.length, 'catalog match', 'catalog matches')}, ${plural(vendorPricing.length, 'vendor price')}`);
+
+  begin('check', 'Checking each line');
+  const results = applyReviewerInputs(runCatalogCheck(items, catalog, vendorPricing, cfg), inputs, cfg);
+
+  // ── Writes: diff against what's in the field now ──
+  const key = field !== null ? `CustomField${field}` : null;
+  const itemById = new Map(items.map((it) => [String(it.SIItemId ?? ''), it]));
+  const body_ = (s: string) => s.replace(/^\[AR[^\]]*\]\s*/, '').trim();
+  const writes: { SIItemId: string; value: string; kind: 'set' | 'clear' }[] = [];
+  let unchanged = 0;
+  const conflicts: string[] = [];
+  if (key) {
+    for (const r of results) {
+      const current = String(itemById.get(r.siItemId)?.[key] ?? '').trim();
+      const desired = r.note ?? '';
+      if (current && !isAutoReviewNote(current)) {
+        if (desired) conflicts.push(r.siItemId); // someone typed their own text — leave it
+        continue;
+      }
+      if (!desired && !current) continue;
+      if (desired && current && body_(desired) === body_(current)) { unchanged++; continue; }
+      writes.push({ SIItemId: r.siItemId, value: desired, kind: desired ? 'set' : 'clear' });
+    }
+  }
+
+  const counts: Record<string, number> = {};
+  for (const r of results) {
+    const k = r.skipped ? 'skipped' : (r.rule ?? (r.catalogProductId ? 'ok' : 'not_in_catalog_unnoted'));
+    counts[k] = (counts[k] ?? 0) + 1;
+  }
+  const summary = {
+    linesChecked: results.filter((r) => !r.skipped).length,
+    counts,
+    notesToSet: writes.filter((w) => w.kind === 'set').length,
+    notesToClear: writes.filter((w) => w.kind === 'clear').length,
+    unchanged,
+    conflicts: conflicts.length,
+  };
+  const notes = results
+    .filter((r) => r.note)
+    .map((r) => ({
+      siItemId: r.siItemId, model: r.model, manufacturer: r.manufacturer, rule: r.rule, note: r.note,
+      location: locations.get(String(itemById.get(r.siItemId)?.LocationId ?? '')) ?? '',
+    }));
+
+  // Every product line, for the Auto-Review page (it offers inputs on lines with no note).
+  const inputById = new Map(inputs.map((i) => [String(i.si_item_id), i]));
+  const lines = results.map((r) => {
+    const it = itemById.get(r.siItemId);
+    return {
+      siItemId: r.siItemId, model: r.model, manufacturer: r.manufacturer,
+      location: locations.get(String(it?.LocationId ?? '')) ?? '',
+      description: String(it?.Description ?? ''),
+      quantity: Number(it?.Quantity ?? 0) || null,
+      unitCost: r.unitCost, pricedFrom: r.pricedFromRaw,
+      inCatalog: !!r.catalogProductId, cheapest: r.cheapest,
+      rule: r.rule, note: r.note, skipped: r.skipped ?? null,
+      input: inputById.get(r.siItemId) ?? null,
+    };
+  });
+  finish('check', `${summary.linesChecked} checked, ${plural(notes.length, 'note')}`);
+
+  // Who/what/when, for the page and the PDF export.
+  const meta = {
+    projectNumber: project.number ?? '',
+    projectName: project.name ?? '',
+    dtoolsProjectName: String(dtProject?.Name ?? ''),
+    ranAt: new Date().toISOString(),
+    ranBy,
+  };
+  const base = () => ({ field, summary, notes, lines, meta, timings: { ...timings, total: Date.now() - t0 } });
+
+  if (!send) return reply({ dryRun: true, conflicts, ...base() });
+  if (writes.length === 0) return reply({ dryRun: false, sent: false, reason: 'Nothing to change', ...base() });
+
+  begin('send', `Sending ${plural(writes.length, 'change')} to D-Tools`);
+  const payload = {
+    ProjectId: project.dtools_project_id,
+    MessageId: crypto.randomUUID(),
+    Date: new Date().toISOString(),
+    UpdateProjectItems: writes.map((w) => ({ SIItemId: w.SIItemId, [key!]: w.value })),
+    UpdateProjectItemFieldIds: [100 + field!], // the review-notes field only
+  };
+  const res = await dtools(apiKey, 'POST', '/Publish/Projects/Update', payload);
+  // D-Tools assigns its own MessageId — track the one it returns.
+  const messageId = res?.MessageId ?? payload.MessageId;
+
+  const { data: push } = await supabase.from('dtools_review_note_pushes').insert({
+    project_id: projectId,
+    dtools_project_id: project.dtools_project_id,
+    message_id: messageId,
+    custom_field: field,
+    notes_set: summary.notesToSet,
+    notes_cleared: summary.notesToClear,
+    lines_checked: summary.linesChecked,
+    summary,
+    created_by: userId,
+  }).select().single();
+  finish('send', 'Sent');
+
+  return reply({ dryRun: false, sent: true, messageId, push, ...base() });
+}
+
 // ── Handler ─────────────────────────────────────────────────────────────────
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders() });
 
-  let body: { projectId?: string; action?: 'run' | 'status'; send?: boolean };
+  let body: { projectId?: string; action?: 'run' | 'status'; send?: boolean; stream?: boolean };
   try { body = await req.json(); } catch { return json({ error: 'Invalid JSON' }, 400); }
-  const { projectId, action = 'run', send = false } = body;
+  const { projectId, action = 'run', send = false, stream = false } = body;
   if (!projectId) return json({ error: 'projectId required' }, 400);
 
   const apiKey = Deno.env.get('DTOOLS_API_KEY');
@@ -157,8 +326,9 @@ serve(async (req) => {
   if (!jwt) return json({ error: 'Missing Authorization header' }, 401);
   const { data: { user }, error: authErr } = await supabase.auth.getUser(jwt);
   if (authErr || !user) return json({ error: 'Invalid or anonymous token' }, 401);
-  const { data: profile } = await supabase.from('profiles').select('role').eq('id', user.id).maybeSingle();
+  const { data: profile } = await supabase.from('profiles').select('role, full_name, email').eq('id', user.id).maybeSingle();
   const isAdmin = profile?.role === 'admin';
+  const ranBy = (profile?.full_name || '').trim() || profile?.email || user.email || '';
   if (!isAdmin) {
     const { data: membership } = await supabase
       .from('project_members').select('project_id').eq('project_id', projectId).eq('user_id', user.id).maybeSingle();
@@ -186,118 +356,32 @@ serve(async (req) => {
     }
 
     // ── run ──
-    const { data: project } = await supabase
-      .from('projects').select('id, number, dtools_project_id').eq('id', projectId).maybeSingle();
-    if (!project?.dtools_project_id) {
-      return json({ error: 'Project is not linked to D-Tools yet — run a D-Tools sync first.' }, 400);
+    const ctx: RunContext = { supabase, apiKey, projectId, send, userId: user.id, ranBy };
+    if (!stream) {
+      const out = await runCheck(ctx, () => {});
+      return json(out.body, out.status);
     }
-
-    const { check: cfg, field } = await loadConfig(supabase);
-    if (send && field === null) {
-      return json({ error: '"dtools_review_notes_field" in Settings must be a text custom field other than 1 (Priced From). The SI Review layout uses 14.' }, 400);
-    }
-
-    // Un-aggregated payload: the only shape where every row has its SIItemId.
-    const raw = await dtools(apiKey, 'GET', `/Subscribe/Projects?id=${encodeURIComponent(project.dtools_project_id)}`);
-    const dtProject = raw?.Project ?? raw;
-    const items: DtoolsItem[] = dtProject?.Items ?? [];
-    const locations = new Map<string, string>();
-    for (const l of dtProject?.Locations ?? []) locations.set(l.Id, l.FullName || l.Name);
-
-    const { catalog, vendorPricing } = await loadCatalog(supabase, items);
-    // Reviewer inputs from the Auto-Review page (reviewed prices, confirm requests).
-    const { data: inputRows, error: inputErr } = await supabase
-      .from('dtools_review_line_inputs')
-      .select('si_item_id, reviewed_cost, reviewed_source, reviewed_on, confirm_requested, confirm_reason, reviewer_name')
-      .eq('project_id', projectId);
-    if (inputErr) throw new Error(`Reviewer inputs: ${inputErr.message}`);
-    const inputs = (inputRows ?? []) as ReviewerInput[];
-    const results = applyReviewerInputs(runCatalogCheck(items, catalog, vendorPricing, cfg), inputs, cfg);
-
-    // ── Writes: diff against what's in the field now ──
-    const key = field !== null ? `CustomField${field}` : null;
-    const itemById = new Map(items.map((it) => [String(it.SIItemId ?? ''), it]));
-    const body_ = (s: string) => s.replace(/^\[AR[^\]]*\]\s*/, '').trim();
-    const writes: { SIItemId: string; value: string; kind: 'set' | 'clear' }[] = [];
-    let unchanged = 0;
-    const conflicts: string[] = [];
-    if (key) {
-      for (const r of results) {
-        const current = String(itemById.get(r.siItemId)?.[key] ?? '').trim();
-        const desired = r.note ?? '';
-        if (current && !isAutoReviewNote(current)) {
-          if (desired) conflicts.push(r.siItemId); // someone typed their own text — leave it
-          continue;
+    // Streamed: one NDJSON line per stage so the page can show real progress.
+    const enc = new TextEncoder();
+    const readable = new ReadableStream({
+      async start(controller) {
+        const write = (obj: unknown) => controller.enqueue(enc.encode(JSON.stringify(obj) + '\n'));
+        try {
+          const out = await runCheck(ctx, (e) => write({ type: 'stage', ...e }));
+          write(out.status === 200
+            ? { type: 'result', data: out.body }
+            : { type: 'error', error: (out.body as { error?: string }).error ?? 'Check failed' });
+        } catch (err) {
+          console.error('[dtools-review-notes]', err);
+          write({ type: 'error', error: err instanceof Error ? err.message : String(err) });
+        } finally {
+          controller.close();
         }
-        if (!desired && !current) continue;
-        if (desired && current && body_(desired) === body_(current)) { unchanged++; continue; }
-        writes.push({ SIItemId: r.siItemId, value: desired, kind: desired ? 'set' : 'clear' });
-      }
-    }
-
-    const counts: Record<string, number> = {};
-    for (const r of results) {
-      const k = r.skipped ? 'skipped' : (r.rule ?? (r.catalogProductId ? 'ok' : 'not_in_catalog_unnoted'));
-      counts[k] = (counts[k] ?? 0) + 1;
-    }
-    const summary = {
-      linesChecked: results.filter((r) => !r.skipped).length,
-      counts,
-      notesToSet: writes.filter((w) => w.kind === 'set').length,
-      notesToClear: writes.filter((w) => w.kind === 'clear').length,
-      unchanged,
-      conflicts: conflicts.length,
-    };
-    const notes = results
-      .filter((r) => r.note)
-      .map((r) => ({
-        siItemId: r.siItemId, model: r.model, manufacturer: r.manufacturer, rule: r.rule, note: r.note,
-        location: locations.get(String(itemById.get(r.siItemId)?.LocationId ?? '')) ?? '',
-      }));
-
-    // Every product line, for the Auto-Review page (it offers inputs on lines with no note).
-    const inputById = new Map(inputs.map((i) => [String(i.si_item_id), i]));
-    const lines = results.map((r) => {
-      const it = itemById.get(r.siItemId);
-      return {
-        siItemId: r.siItemId, model: r.model, manufacturer: r.manufacturer,
-        location: locations.get(String(it?.LocationId ?? '')) ?? '',
-        description: String(it?.Description ?? ''),
-        quantity: Number(it?.Quantity ?? 0) || null,
-        unitCost: r.unitCost, pricedFrom: r.pricedFromRaw,
-        inCatalog: !!r.catalogProductId, cheapest: r.cheapest,
-        rule: r.rule, note: r.note, skipped: r.skipped ?? null,
-        input: inputById.get(r.siItemId) ?? null,
-      };
+      },
     });
-
-    if (!send) return json({ dryRun: true, field, summary, notes, conflicts, lines });
-    if (writes.length === 0) return json({ dryRun: false, sent: false, field, summary, notes, lines, reason: 'Nothing to change' });
-
-    const payload = {
-      ProjectId: project.dtools_project_id,
-      MessageId: crypto.randomUUID(),
-      Date: new Date().toISOString(),
-      UpdateProjectItems: writes.map((w) => ({ SIItemId: w.SIItemId, [key!]: w.value })),
-      UpdateProjectItemFieldIds: [100 + field!], // the review-notes field only
-    };
-    const res = await dtools(apiKey, 'POST', '/Publish/Projects/Update', payload);
-    // D-Tools assigns its own MessageId — track the one it returns.
-    const messageId = res?.MessageId ?? payload.MessageId;
-
-    const { data: push } = await supabase.from('dtools_review_note_pushes').insert({
-      project_id: projectId,
-      dtools_project_id: project.dtools_project_id,
-      message_id: messageId,
-      custom_field: field,
-      notes_set: summary.notesToSet,
-      notes_cleared: summary.notesToClear,
-      lines_checked: summary.linesChecked,
-      summary,
-      created_by: user.id,
-    }).select().single();
-
-    return json({ dryRun: false, sent: true, messageId, push, field, summary, notes, lines });
+    return new Response(readable, {
+      headers: { ...corsHeaders(), 'Content-Type': 'application/x-ndjson', 'Cache-Control': 'no-store' },
+    });
   } catch (err) {
     console.error('[dtools-review-notes]', err);
     return json({ error: err instanceof Error ? err.message : String(err) }, 500);

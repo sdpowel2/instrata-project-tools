@@ -421,7 +421,7 @@ export function AutoReviewPage() {
     return (
       <div className="p-6 max-w-6xl">
         {projectId && (
-          <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} />
+          <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} projectNumber={project?.number} projectName={project?.name} />
         )}
         {/* Still show upload section even when no runs exist yet */}
         {isAdmin && (
@@ -470,7 +470,7 @@ export function AutoReviewPage() {
       </div>
 
       {projectId && (
-        <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} />
+        <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} projectNumber={project?.number} projectName={project?.name} />
       )}
 
       {/* ── CSV Upload (admin only) ───────────────────────────────────────── */}
