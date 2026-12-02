@@ -6,6 +6,8 @@
  *   1. Summary   — who/when, line counts, potential savings at the cheapest catalog vendor
  *   2. Action items — every line that needs something, with what to change and how
  *   3. All products — every product line by location with its status
+ * A past review (Review history → Export PDF) also marks each action item New /
+ * Updated / Still open and lists the notes that review cleared.
  * Landscape Letter, same brand band as the other exports (exportGrossMarginPDF.ts).
  */
 import { PDFDocument, PDFPage, PDFFont, StandardFonts, rgb, PageSizes, type RGB, type PDFImage } from 'pdf-lib';
@@ -102,9 +104,23 @@ async function fetchImageBytes(url: string): Promise<Uint8Array> {
 
 interface Col { key: string; label: string; w: number; align?: 'right' }
 
+/** A saved review from the history (one send to D-Tools). */
+export interface CatalogCheckReviewInfo {
+  number: number;     // Review #N
+  sentAt: string;     // ISO
+  status: string;     // D-Tools import status, as shown on the page
+}
+
+const CHANGE_TAG: Partial<Record<NonNullable<ReviewLine['change']>, { label: string }>> = {
+  new:        { label: 'New in this review' },
+  updated:    { label: 'Updated in this review' },
+  still_open: { label: 'Still open from the last review' },
+};
+
 export async function exportCatalogCheckPDF(
   result: ReviewNotesResult,
   fallback: { projectNumber?: string; projectName?: string } = {},
+  review?: CatalogCheckReviewInfo,
 ): Promise<void> {
   const lines = result.lines ?? [];
   // The function sends meta; the page's own project fields cover an older deploy.
@@ -123,8 +139,10 @@ export async function exportCatalogCheckPDF(
   try { logo = await pdf.embedPng(await fetchImageBytes(instrataLogoUrl)); } catch { /* logo optional */ }
 
   const projectLabel = [meta.projectNumber, meta.projectName].filter(Boolean).join(' - ') || 'Project';
+  const title = review ? `D-Tools Catalog Check - Review #${review.number}` : 'D-Tools Catalog Check';
   const ranAt = meta.ranAt ? new Date(meta.ranAt) : new Date();
-  const ranAtLabel = ranAt.toLocaleString('en-US', { year: 'numeric', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  // A past review has five detail columns, so its date uses the short month.
+  const ranAtLabel = ranAt.toLocaleString('en-US', { year: 'numeric', month: review ? 'short' : 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 
   let page!: PDFPage;
   let y = 0;
@@ -147,11 +165,11 @@ export async function exportCatalogCheckPDF(
       page.drawImage(logo, { x: MARGIN, y: PAGE_H - bandH / 2 - (logo.height * s) / 2, width: w, height: logo.height * s });
     }
     if (first) {
-      textRight('D-Tools Catalog Check', PAGE_W - MARGIN, PAGE_H - 30, bold, 18, WHITE);
+      textRight(title, PAGE_W - MARGIN, PAGE_H - 30, bold, 18, WHITE);
       textRight(projectLabel, PAGE_W - MARGIN, PAGE_H - 50, font, 10, rgb(0.8, 0.84, 0.95));
       y = PAGE_H - 92;
     } else {
-      textRight(`D-Tools Catalog Check  |  ${projectLabel}`, PAGE_W - MARGIN, PAGE_H - 22, font, 9, WHITE);
+      textRight(`${title}  |  ${projectLabel}`, PAGE_W - MARGIN, PAGE_H - 22, font, 9, WHITE);
       y = PAGE_H - 58;
       repeatHeader?.();
     }
@@ -219,10 +237,11 @@ export async function exportCatalogCheckPDF(
   const details: [string, string][] = [
     ['Project', projectLabel],
     ['D-Tools project', meta.dtoolsProjectName || '-'],
-    ['Checked', ranAtLabel],
-    ['Run by', meta.ranBy || '-'],
+    [review ? 'Sent to D-Tools' : 'Checked', ranAtLabel],
+    [review ? 'Sent by' : 'Run by', meta.ranBy || '-'],
+    ...(review ? [['D-Tools status', review.status] as [string, string]] : []),
   ];
-  const dColW = CONTENT_W / 4;
+  const dColW = CONTENT_W / details.length;
   details.forEach(([k, v], i) => {
     const x = MARGIN + i * dColW;
     text(k.toUpperCase(), x, y, bold, 7, ORANGE);
@@ -284,6 +303,8 @@ export async function exportCatalogCheckPDF(
       const w = (k: string) => ACOLS.find((c) => c.key === k)!.w - 8;
       const todo = l.note ? noteBody(l.note) : 'Not in the catalog. Confirm the cost with the vendor or a quote, or add the product to the catalog.';
       const nameLines = wrap(`${l.manufacturer} ${l.model}`, bold, 8, w('item'));
+      const tag = review && l.change ? CHANGE_TAG[l.change] : undefined;
+      const findingLines = wrap(st.label, bold, 8, w('finding'));
       tableRow(ACOLS, {
         n: { lines: [String(i + 1)], color: MID_GRAY },
         loc: { lines: wrap(l.location || '-', font, 8, w('loc')).slice(0, 3), color: DARK_GRAY },
@@ -294,8 +315,37 @@ export async function exportCatalogCheckPDF(
         qty: { lines: [l.quantity ? String(l.quantity) : '-'] },
         cost: { lines: [usd(l.unitCost)] },
         pf: { lines: wrap(l.pricedFrom || 'blank', font, 8, w('pf')).slice(0, 2), color: l.pricedFrom ? BLACK : MID_GRAY },
-        finding: { lines: wrap(st.label, bold, 8, w('finding')), font: bold, color: st.color },
+        // Past review: the change tag sits under the finding, in regular gray.
+        finding: tag
+          ? { lines: [...findingLines, ...wrap(tag.label, font, 8, w('finding'))], boldLines: findingLines.length, color: st.color }
+          : { lines: findingLines, font: bold, color: st.color },
         todo: { lines: wrap(todo, font, 8, w('todo')) },
+      }, { shade: i % 2 === 1 });
+    });
+    repeatHeader = null;
+    y -= 10;
+  }
+
+  // ════ Notes cleared (past review only) ════════════════════════════════════
+  const cleared = review ? lines.filter((l) => l.change === 'cleared') : [];
+  if (cleared.length) {
+    const CCOLS: Col[] = [
+      { key: 'n', label: '#', w: 22 },
+      { key: 'loc', label: 'Location', w: 110 },
+      { key: 'item', label: 'Item', w: 190 },
+      { key: 'was', label: 'Note cleared (the line was fixed)', w: CONTENT_W - (22 + 110 + 190) },
+    ];
+    ensure(90);
+    section('Notes cleared in this review', `${cleared.length} line${cleared.length === 1 ? '' : 's'} fixed since the last review`);
+    repeatHeader = () => tableHeader(CCOLS);
+    tableHeader(CCOLS);
+    cleared.forEach((l, i) => {
+      const w = (k: string) => CCOLS.find((c) => c.key === k)!.w - 8;
+      tableRow(CCOLS, {
+        n: { lines: [String(i + 1)], color: MID_GRAY },
+        loc: { lines: wrap(l.location || '-', font, 8, w('loc')).slice(0, 3), color: DARK_GRAY },
+        item: { lines: wrap(`${l.manufacturer} ${l.model}`, bold, 8, w('item')), font: bold },
+        was: { lines: wrap(l.previousNote ? noteBody(l.previousNote) : '-', font, 8, w('was')), color: GREEN },
       }, { shade: i % 2 === 1 });
     });
     repeatHeader = null;
@@ -359,7 +409,7 @@ export async function exportCatalogCheckPDF(
   const generated = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' });
   pages.forEach((p, i) => {
     p.drawRectangle({ x: 0, y: 0, width: PAGE_W, height: 6, color: ORANGE });
-    p.drawText(sanitize(`Instrata Project Tools - D-Tools Catalog Check - ${projectLabel} - Generated ${generated}`), {
+    p.drawText(sanitize(`Instrata Project Tools - ${title} - ${projectLabel} - Generated ${generated}`), {
       x: MARGIN, y: 16, size: 7.5, font: italic, color: MID_GRAY,
     });
     const pg = `Page ${i + 1} of ${pages.length}`;
@@ -373,7 +423,8 @@ export async function exportCatalogCheckPDF(
   const a = document.createElement('a');
   a.href = url;
   const stamp = `${ranAt.getFullYear()}-${String(ranAt.getMonth() + 1).padStart(2, '0')}-${String(ranAt.getDate()).padStart(2, '0')}`;
-  a.download = sanitize(`${meta.projectNumber || 'Project'} - D-Tools Catalog Check - ${stamp}.pdf`).replace(/[\\/:*?"<>|]/g, '-');
+  const reviewPart = review ? ` - Review ${review.number}` : '';
+  a.download = sanitize(`${meta.projectNumber || 'Project'} - D-Tools Catalog Check${reviewPart} - ${stamp}.pdf`).replace(/[\\/:*?"<>|]/g, '-');
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

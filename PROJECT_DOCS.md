@@ -892,6 +892,16 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 - **Area** — what changed and why.
 -->
 
+### 2026-12-02 — Catalog Check review history
+
+- **Review history** — each send to D-Tools is now kept as a review. "Review history" at the bottom of the D-Tools Catalog Check panel (`CatalogCheckHistory.tsx`) has a dropdown of reviews, e.g. "Review #2 · Dec 4, 2026 · Seth Powell · 1 new, 2 cleared". The selected review shows:
+  - its notes by location, each tagged New, Updated, Still open or Cleared (cleared notes are crossed out, and an updated note shows what it replaced);
+  - its D-Tools import status;
+  - an Export PDF button. The PDF is titled "Review #N", tags each action item, and adds a "Notes cleared in this review" table.
+- **Function (v6)** — `dtools-review-notes` gives each line a `change` and its `previousNote`, and on a send stores `{ meta, field, summary, lines }` in the push's new `snapshot` column. If that insert fails, the push is still logged without the snapshot. `status` now refreshes every pending push (the latest 10), not just the latest one.
+- **Migration** — `add_dtools_review_history.sql` adds `dtools_review_note_pushes.snapshot jsonb`. Sends from before it show their counts only.
+- A dry run (opening the page, Run check) is not saved; only sends are.
+
 ### 2026-12-02 — Auto-Review turned on; D-Tools CSV upload removed
 
 - **Feature flag** — `FEATURES.autoReview` is now `true`. That shows the Auto-Review page, its sidebar link, its project overview card, the dashboard "Auto-Review items" tile and the admin Needs Review card.

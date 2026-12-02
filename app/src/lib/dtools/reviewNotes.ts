@@ -9,7 +9,9 @@
  *
  *   previewReviewNotes(id)  — dry run, returns the notes that would be written
  *   sendReviewNotes(id)     — publish to D-Tools (admin only); applies on next SI check-out
- *   reviewNotesStatus(id)   — refresh the latest publish's D-Tools status
+ *   reviewNotesStatus(id)   — refresh pending publishes' D-Tools status
+ *   fetchReviewHistory(id)  — every send on the project (newest first)
+ *   fetchReviewSnapshot(id) — one send's saved lines and notes
  */
 
 import { supabase } from '../supabase';
@@ -51,7 +53,12 @@ export interface ReviewLine {
   note: string | null;                 // what will be written to SI (null = no note)
   skipped: string | null;              // why the line wasn't checked
   input: ReviewLineInput | null;
+  change?: ReviewLineChange | null;    // what a send does to the field (older deploys: absent)
+  previousNote?: string | null;        // what was in the field before
 }
+
+/** What a send does to a line's Review Notes field. */
+export type ReviewLineChange = 'new' | 'updated' | 'still_open' | 'cleared' | 'manual' | 'none';
 
 /** Lines the pricing walkthrough covers: not in catalog, checked, and not handled yet. */
 export const isOutstanding = (l: ReviewLine) =>
@@ -75,6 +82,7 @@ export interface ReviewNotesSummary {
   notesToClear: number;
   unchanged: number;
   conflicts: number;
+  changes?: Record<ReviewLineChange, number>;
 }
 
 export interface ReviewNotePush {
@@ -195,6 +203,71 @@ export const sendReviewNotes = (projectId: string) =>
 
 export const reviewNotesStatus = (projectId: string) =>
   invoke<{ push: ReviewNotePush | null }>({ projectId, action: 'status' });
+
+// ── Review history (one entry per send; read straight from the push log) ────
+
+export interface ReviewHistoryEntry {
+  id: string;
+  number: number;                      // 1 = first review on the project
+  createdAt: string;
+  status: ReviewNotePush['status'];
+  errorMessage: string | null;
+  importedOn: string | null;
+  notesSet: number;
+  notesCleared: number;
+  linesChecked: number;
+  changes: Record<ReviewLineChange, number> | null;   // null for sends before the history existed
+  ranBy: string;
+  hasSnapshot: boolean;
+}
+
+export interface ReviewSnapshot {
+  meta: ReviewRunMeta;
+  field: number | null;
+  summary: ReviewNotesSummary;
+  lines: ReviewLine[];
+}
+
+/** Every send on the project, newest first, without the (large) snapshots. */
+export async function fetchReviewHistory(projectId: string): Promise<ReviewHistoryEntry[]> {
+  const { data, error } = await supabase
+    .from('dtools_review_note_pushes')
+    .select('id, created_at, status, error_message, imported_on, notes_set, notes_cleared, lines_checked, summary, ran_by:snapshot->meta->>ranBy, ran_at:snapshot->meta->>ranAt, profiles(full_name, email)')
+    .eq('project_id', projectId)
+    .order('created_at', { ascending: true });
+  if (error) throw new Error(error.message);
+  type Row = {
+    id: string; created_at: string; status: ReviewNotePush['status']; error_message: string | null;
+    imported_on: string | null; notes_set: number; notes_cleared: number; lines_checked: number;
+    summary: Partial<ReviewNotesSummary> | null; ran_by: string | null; ran_at: string | null;
+    profiles: { full_name: string | null; email: string | null } | null;
+  };
+  return ((data ?? []) as unknown as Row[]).map((r, i) => ({
+    id: r.id,
+    number: i + 1,
+    createdAt: r.created_at,
+    status: r.status,
+    errorMessage: r.error_message,
+    importedOn: r.imported_on,
+    notesSet: r.notes_set,
+    notesCleared: r.notes_cleared,
+    linesChecked: r.lines_checked,
+    changes: r.summary?.changes ?? null,
+    ranBy: r.ran_by || r.profiles?.full_name || r.profiles?.email || '',
+    hasSnapshot: !!r.ran_at,
+  })).reverse();
+}
+
+/** One review's full snapshot (null for sends before the history existed). */
+export async function fetchReviewSnapshot(pushId: string): Promise<ReviewSnapshot | null> {
+  const { data, error } = await supabase
+    .from('dtools_review_note_pushes')
+    .select('snapshot')
+    .eq('id', pushId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return (data?.snapshot as ReviewSnapshot | null) ?? null;
+}
 
 // ── Reviewer inputs (admin-only writes; RLS enforces it) ────────────────────
 

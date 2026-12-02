@@ -11,7 +11,8 @@
  *
  * "Run check" streams real progress (D-Tools fetch → catalog match → check),
  * then opens a walkthrough of the lines the catalog can't price. "Export PDF"
- * saves a branded record of the run (utils/exportCatalogCheckPDF.ts).
+ * saves a branded record of the run (utils/exportCatalogCheckPDF.ts). Each send
+ * is kept as a review; "Review history" lists them (CatalogCheckHistory.tsx).
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -22,6 +23,7 @@ import {
   isOutstanding, type ReviewLine, type ReviewNotePush, type ReviewNotesResult, type ReviewNoteRule, type ReviewStage, type ReviewStageEvent,
 } from '../lib/dtools/reviewNotes';
 import { CatalogCheckWalkthrough } from './CatalogCheckWalkthrough';
+import { CatalogCheckHistory } from './CatalogCheckHistory';
 import { exportCatalogCheckPDF } from '../utils/exportCatalogCheckPDF';
 
 const RULE_CHIP: Record<ReviewNoteRule, { label: string; cls: string }> = {
@@ -275,6 +277,14 @@ export function DtoolsReviewNotesPanel({
           </>
         ) : null}
       </div>
+
+      {/* One entry per send to D-Tools; re-reads after a send or a status refresh. */}
+      <CatalogCheckHistory
+        projectId={projectId}
+        refreshKey={`${push?.id ?? ''}:${push?.status ?? ''}`}
+        projectNumber={projectNumber}
+        projectName={projectName}
+      />
 
       <CatalogCheckWalkthrough
         open={!!walkItems}

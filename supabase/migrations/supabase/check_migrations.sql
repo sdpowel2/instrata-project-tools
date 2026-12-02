@@ -21,6 +21,7 @@ with checks(migration, applied) as (
     ('add_dtools_project_fields',            (exists (select 1 from information_schema.columns where table_schema='public' and table_name='projects' and column_name='dtools_project_id'))),
     ('add_dtools_review_notes',              (to_regclass('public.dtools_review_note_pushes') is not null)),
     ('add_dtools_review_line_inputs',        (to_regclass('public.dtools_review_line_inputs') is not null)),
+    ('add_dtools_review_history',            (exists (select 1 from information_schema.columns where table_schema='public' and table_name='dtools_review_note_pushes' and column_name='snapshot'))),
     ('add_legacy_engineer',                  (exists (select 1 from information_schema.columns where table_schema='public' and table_name='projects' and column_name='legacy_engineer_id'))),
     -- add_mcp_tokens is intentionally absent: its objects are removed by drop_mcp_tokens (below).
     ('drop_mcp_tokens',                      (to_regclass('public.mcp_tokens') is null and not exists (select 1 from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname='resolve_mcp_token'))),
