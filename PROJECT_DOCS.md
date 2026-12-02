@@ -347,6 +347,14 @@ DTools pricing parity (`add_dtools_pricing_parity.sql`): `labor_type` text — f
 
 **RLS:** authenticated read; admin (`profiles.role='admin'`) write.
 
+### D-Tools Review Notes (`add_dtools_review_notes.sql`)
+
+| Table | Purpose |
+|---|---|
+| `dtools_review_note_pushes` | One row per publish of Auto-Review notes to a D-Tools project by `dtools-review-notes`. `message_id` is **D-Tools' own MessageId** from the publish response (it ignores the one we send). `status` ∈ pending/imported/failed, refreshed via `PublishedMessageStatus`. `custom_field` = the SI item custom field written; `notes_set` / `notes_cleared` / `lines_checked`; `summary` jsonb (counts per rule). Service-role writes only; authenticated read. |
+
+Also seeds `review_config` keys: `dtools_review_notes_field` (**14**: SI item Custom Field 14, long text, API field id 114; the writer falls back to 14 when blank and refuses CF1, which is Priced From), `review_cost_match_tolerance_pct` (0.25), `review_cheaper_min_pct` (1), `review_cheaper_min_dollars` (1), `review_note_missing_priced_from` (yes), `review_note_not_in_catalog` (no), `review_vendor_aliases`, `review_skip_manufacturers` (Premiere). They show up automatically under Settings → Auto Review Thresholds.
+
 ### Product Catalog Extensions
 
 `add_catalog_cost_uom.sql` adds `cost`, `unit_of_measure`, `price_date`.
@@ -516,6 +524,14 @@ All under `supabase/functions/`. Deno runtime. CORS allowed from `*`.
 - **External APIs:** D-Tools
 - **Tables touched:** `project_bom_items` (DELETE/INSERT), `change_orders` + `change_order_items` (DELETE/INSERT), `projects` (UPDATE incl. root snapshot, sync delta, labor meta, **gm meta**)
 - **Auth:** accepts the internal service-role call from `dtools-import-project`; otherwise requires an authenticated user who is a member/admin of the target `projectId` — closing the arbitrary-UUID overwrite (security pass 2026-07).
+
+### `dtools-review-notes`
+- **Purpose:** Auto-Review's per-line catalog cost check against the **live** D-Tools project. Findings are written into a dedicated SI line-item custom field ("Review Notes", shown in an SI Review layout) so the IC fixes their own estimate. Pricing is never changed. Body `{ projectId, action?: 'run' | 'status', send?: boolean }`: `run` without `send` is a dry run that returns the notes; `send: true` publishes (admin only); `status` refreshes the latest push.
+- **Check (`catalogCheck.ts`):** pure module, verified offline by `scripts/verify-catalog-check.mts` (synthetic cases plus a smoke run of the `/Pricing` catalog exports against `Reference/*.json` payloads). Per product line it resolves the catalog product (model, then part number, manufacturer to disambiguate) and its `product_vendor_pricing` rows, reads **Priced From** from `CustomField1` (date stripped: "Almo 2-12-26" → "Almo"), and matches it to a catalog vendor by name words ("Crestron" ~ "Crestron Electronics", "Almo" ~ "Exertis Almo") plus `review_vendor_aliases`. Rules: `CHEAPER_SOURCE` (cost matches the Priced From vendor but another vendor is cheaper by ≥ 1% and ≥ $1), `COST_MISMATCH`, `UNLISTED_VENDOR` (ADI/CDW etc. while a catalog vendor is cheaper), `MISSING_PRICED_FROM`, `COST_VS_CATALOG` (no vendor rows), `NOT_IN_CATALOG` (off by default). **Correct lines get no note.** Skips OFE, non-billable, S&H/MISC/free items, misc hardware lines and `review_skip_manufacturers` (Premiere).
+- **Writes:** one `POST /Publish/Projects/Update` with `UpdateProjectItemFieldIds: [114]` (Custom Field 14, the notes field, only). CF1 (Priced From) is excluded from the writable set in code. Each note starts with `[AR MM/DD]`. A line whose note body is unchanged isn't rewritten; a line that's now clean has its old `[AR` note cleared; a field holding someone's own text (no `[AR` prefix) is never overwritten and is reported as a conflict. SI applies the update on the next check-out of the project. Logged in `dtools_review_note_pushes`.
+- **External APIs:** D-Tools (Subscribe project, Publish update, message status)
+- **Tables touched:** reads `projects`, `review_config`, `product_catalog`, `product_vendor_pricing`; inserts/updates `dtools_review_note_pushes`
+- **Auth:** user JWT; admins and project members can dry-run, only admins can send.
 
 ### `monday-manager-dashboard`
 - **Purpose:** Pull "New Requests" group from Pre-Sales board, return two buckets: `triage` (date set, no engineer) and `review` (status="Review"). Both sorted by due date asc. Optional `debugNameQuery` dumps raw column data for matching item names.
@@ -718,7 +734,7 @@ Compatible with both **native API webhooks** (`webhooks` GraphQL mutation) and *
 |---|---|
 | `SUPABASE_URL` | every function |
 | `SUPABASE_SERVICE_ROLE_KEY` | every function |
-| `DTOOLS_API_KEY` | `dtools-list-projects`, `dtools-import-project`, `dtools-project-lookup` |
+| `DTOOLS_API_KEY` | `dtools-list-projects`, `dtools-import-project`, `dtools-project-lookup`, `dtools-review-notes`. Keys are per SI user **and per integration**: a key only sees projects exported to its own integration (other keys get empty lists and 404s, not a 401). The current key has publish rights (verified 2026-12-01). |
 | `MONDAY_API_TOKEN` | `monday-manager-dashboard`, `monday-webhook`, `monday-backfill` |
 | `MONDAY_WEBHOOK_SECRET` | `monday-webhook` — shared secret gating inbound webhook calls (added 2026-07). Must match the `?token=` on the delivery URL configured in Monday. |
 | `MONDAY_PRESALES_BOARD_ID` (optional, default `3477536693`) | `monday-manager-dashboard` |
@@ -873,6 +889,13 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 ### YYYY-MM-DD
 - **Area** — what changed and why.
 -->
+
+### 2026-12-01 — Auto-Review: catalog cost notes written into D-Tools (scaffold, branch `explore/dtools-price-pushback`)
+- **Feasibility** (`Product Spec/dtools-price-pushback-feasibility.md`): the SI API can update an existing project's lines (`POST /Publish/Projects/Update`, matched by `SIItemId`, limited to chosen fields). Tested on PREMI-0006: a cost push applied **automatically** when the project was next opened. Updates sent while a project is checked out stay Pending until it's checked in and back out. The change surfaced only as an unexplained "Pricing Difference" in SI's Compare and Sync with Catalog window. A custom-field-only update landed cleanly and stayed out of that window.
+- **Decision (Seth):** don't push prices. Write review findings into a line-item custom field instead, so ICs see them line by line in an SI Review layout and fix their own pricing.
+- **New:** `dtools-review-notes` edge function + pure `catalogCheck.ts` (vendor-aware cost check: correct, cheaper source, cost mismatch, unlisted vendor, blank Priced From), `scripts/verify-catalog-check.mts`, `app/src/lib/dtools/reviewNotes.ts` (client wrapper, no UI yet), migration `add_dtools_review_notes.sql`, test script `scripts/test-dtools-price-push.mts`.
+- **Notes field:** SI item Custom Field 14 (long text, API id 114), confirmed by Seth. CF1 stays Priced From and is never written.
+- **Not done:** UI on the Auto-Review page (feature-flagged off), running the migration, deploying the function.
 
 ### 2026-10-23 — Coordinator: set aside items that can never match Salesforce
 - **Set aside** (Seth): change orders and other monday items that will never agree with a Salesforce record can be set aside from the Coordinator page, from the Data Cleanliness item lists or from a backfill / "isn't linked" task's item list, with a reason (Change order / Other) and a note. The sync then skips them: no blank-field count (the count shows how many were set aside), no backfill link or problem, no writes, no "isn't linked" task; open tasks drop them within a minute. A new **Set aside** tab lists them with who / when and a **Restore** button. A set-aside item that holds a Salesforce link hands it to the other item with the same Salesforce ID at the next backfill (the real deal behind a change order). Proposal Type (Bid / Negotiated) is untouched because management reporting uses it. Migration `sync_set_aside.sql` (both schemas; table `item_set_aside`, audited).
