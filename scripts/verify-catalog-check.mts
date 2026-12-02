@@ -6,7 +6,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import {
-  runCatalogCheck, applyReviewerInputs, vendorFromPricedFrom, vendorMatches, isAutoReviewNote,
+  runCatalogCheck, applyReviewerInputs, vendorFromPricedFrom, dateFromPricedFrom, vendorMatches, isAutoReviewNote,
   DEFAULT_CHECK_CONFIG, type CatalogProduct, type VendorPrice, type DtoolsItem, type CheckConfig, type ReviewerInput,
 } from '../supabase/functions/dtools-review-notes/catalogCheck.ts';
 import { parseCsv } from '../app/src/utils/reviewEngine.ts';
@@ -23,8 +23,19 @@ const pf: [string, string | null][] = [
   ['Almo 2-12-26', 'Almo'], ['Crestron 3/11/26', 'Crestron'], ['Legrand 2/2026', 'Legrand'],
   ['Almo 11/30/2026', 'Almo'], ['LEGRAND', 'LEGRAND'], ['Apple.com', 'Apple.com'],
   ['Sonance/Iport', 'Sonance/Iport'], ['', null], ['  ', null], ['Lightware 6-10-25', 'Lightware'],
+  ['Biamp 10 20 26', 'Biamp'], ['Crestron Electronics 10 20 2026', 'Crestron Electronics'],
+  ['Synnex 10 20 26 Per Pair', 'Synnex'], ['Almo (2-12-26)', 'Almo'], ['10/20/26 Almo', 'Almo'],
+  ['Sonance 8 Pack', 'Sonance 8 Pack'],
 ];
 for (const [raw, want] of pf) check(`"${raw}" → ${JSON.stringify(want)}`, vendorFromPricedFrom(raw) === want, `got ${JSON.stringify(vendorFromPricedFrom(raw))}`);
+
+console.log('\nPriced From → date');
+const pd: [string, string | null][] = [
+  ['Biamp 10 20 26', '2026-10-20'], ['Almo 2-12-26', '2026-02-12'], ['Almo 11/30/2026', '2026-11-30'],
+  ['Crestron 3/11', null], ['Legrand 2/2026', null], ['LEGRAND', null], ['Almo 13/40/26', null],
+  ['Synnex 10 20 26 Per Pair', '2026-10-20'],
+];
+for (const [raw, want] of pd) check(`"${raw}" → ${JSON.stringify(want)}`, dateFromPricedFrom(raw) === want, `got ${JSON.stringify(dateFromPricedFrom(raw))}`);
 
 console.log('\nVendor matching');
 const vm: [string, string, boolean][] = [
@@ -88,6 +99,48 @@ check('labor / calculated rows ignored', runCatalogCheck([{ TypeId: 2, SIItemId:
 console.log('\nExample notes');
 for (const r of results) if (r.note) console.log(`  ${r.note}`);
 
+// ── 2a. Matching (case, description) + Priced From wording + newer-than-catalog ──
+console.log('\nMatching and wording');
+const mCatalog: CatalogProduct[] = [
+  // Biamp SKU row: model/part are Biamp's SKU, the description is the model name.
+  { id: 'b-a460', manufacturer: 'Biamp Systems', model_number: '920-00438-00001', part_number: '920-00438-00001', description: 'AMP-A460H', cost: 577.5 },
+  { id: 'b-ms1e', manufacturer: 'Biamp Systems', model_number: '920-00423-00001', part_number: '920-00423-00001', description: 'Vocia MS-1e', cost: 4489 },
+  { id: 'x-desc', manufacturer: 'Acme', model_number: 'ACME-1', description: 'HUB-8', cost: 100 },        // other mfr's description
+  { id: 'c-tsw', manufacturer: 'Crestron Electronics', model_number: 'TSW-1070-B-S', cost: 1180 },
+  { id: 'c-own', manufacturer: 'Chief', model_number: 'XSM1U', cost: 295.83, preferred_vendor: 'Chief', priced_from: 'Chief 09/01/2026', price_date: '2026-09-01' },
+];
+const mVendors: VendorPrice[] = [
+  { product_id: 'b-a460', vendor: 'Biamp Systems', dealer_cost: 577.5, promo_cost: null, priced_from: 'Biamp Systems 06/30/2026', price_date: '2026-06-30' },
+  { product_id: 'b-ms1e', vendor: 'Biamp Systems', dealer_cost: 4489, promo_cost: null, priced_from: 'Biamp Systems 06/30/2026', price_date: '2026-06-30' },
+  { product_id: 'c-tsw', vendor: 'Synnex', dealer_cost: 1129, promo_cost: null, price_date: '2026-11-30' },   // no priced_from: built from vendor + date
+];
+const mRes = runCatalogCheck([
+  item({ SIItemId: 'm1', Manufacturer: 'Biamp Systems', Model: 'AMP-A460H', UnitCost: 545, CustomField1: 'Biamp 10 20 26' }),
+  item({ SIItemId: 'm2', Manufacturer: 'Biamp Systems', Model: 'VOCIA MS-1E', UnitCost: 4489, CustomField1: 'Biamp 10 20 26' }),
+  item({ SIItemId: 'm3', Manufacturer: 'Netgear', Model: 'HUB-8', UnitCost: 90 }),
+  item({ SIItemId: 'm4', Manufacturer: 'Crestron Electronics', Model: 'tsw-1070-b-s', UnitCost: 1180, CustomField1: 'Synnex 3/1/26' }),
+  item({ SIItemId: 'm5', Manufacturer: 'Chief', Model: 'XSM1U', UnitCost: 325, CustomField1: 'Chief 11 15 26' }),
+  item({ SIItemId: 'm6', Manufacturer: 'Biamp Systems', Model: 'AMP-A460H', UnitCost: 600, CustomField1: 'Biamp 1 5 26' }),
+], mCatalog, mVendors, cfg);
+const mBy = (id: string) => mRes.find((r) => r.siItemId === id);
+check('Biamp model matches its SKU row by description', mBy('m1')?.catalogProductId === 'b-a460', JSON.stringify(mBy('m1')));
+check('…and the cost note names the catalog source',
+  mBy('m1')?.note === '[AR 12/01] Cost $545.00 vs Biamp Systems catalog $577.50 (-$32.50 / -5.6%) - Priced From: Biamp Systems 06/30/2026. Line priced 10/20/2026, newer than this catalog price.',
+  JSON.stringify(mBy('m1')?.note));
+check('…and flags the line as newer than the catalog', mBy('m1')?.newerThanCatalog === true);
+check('description match ignores case ("VOCIA MS-1E" = "Vocia MS-1e") and a correct cost has no note',
+  mBy('m2')?.catalogProductId === 'b-ms1e' && mBy('m2')?.note === null, JSON.stringify(mBy('m2')));
+check('description match needs the same manufacturer', mBy('m3')?.catalogProductId === null);
+check('model match ignores case', mBy('m4')?.catalogProductId === 'c-tsw');
+check('vendor source built from vendor + date when priced_from is empty',
+  !!mBy('m4')?.note?.includes('vs Synnex catalog $1,129.00 (+$51.00 / +4.5%) - Priced From: Synnex 11/30/2026.'), JSON.stringify(mBy('m4')?.note));
+check('older line date is not flagged newer', mBy('m4')?.newerThanCatalog === undefined && !mBy('m4')?.note?.includes('newer'));
+check('COST_VS_CATALOG names the catalog source and the newer line date',
+  mBy('m5')?.rule === 'COST_VS_CATALOG' && mBy('m5')?.note === '[AR 12/01] Cost $325.00 vs catalog $295.83 (+$29.17 / +9.9%) - Priced From: Chief 09/01/2026. Line priced 11/15/2026, newer than this catalog price.',
+  JSON.stringify(mBy('m5')?.note));
+check('line dated before the catalog price is not flagged newer', mBy('m6')?.rule === 'COST_MISMATCH' && !mBy('m6')?.newerThanCatalog);
+for (const r of mRes) if (r.note) console.log(`    ${r.note}`);
+
 // ── 2b. Reviewer inputs (reviewed price / please confirm) ───────────────────
 console.log('\nReviewer inputs');
 const inp = (o: Partial<ReviewerInput>): ReviewerInput => ({
@@ -128,6 +181,26 @@ check('reason ending in "?" keeps its question mark',
 check('line with no input is untouched', rvBy('r5')?.note === null && rvBy('r5')?.rule === null);
 check('confirm on a skipped line un-skips it', rvBy('r6')?.rule === 'CONFIRM_PRICE' && rvBy('r6')?.skipped === undefined, JSON.stringify(rvBy('r6')));
 for (const r of rv) if (r.note) console.log(`    ${r.note}`);
+
+console.log('\nApprovals');
+const apItems = [
+  item({ SIItemId: 'a1', UnitCost: 730, CustomField1: 'Almo 2/2026' }),                       // COST_MISMATCH, approved at 730
+  item({ SIItemId: 'a2', UnitCost: 740, CustomField1: 'Almo 2/2026' }),                       // approved at 730, cost now 740
+  item({ SIItemId: 'a3', Manufacturer: 'Absen', Model: 'ADI-ONLY', UnitCost: 1200 }),         // not in catalog, approved (ADI pricing)
+  item({ SIItemId: 'a4', UnitCost: 730, CustomField1: 'Almo 2/2026' }),                       // approved + confirm → approval wins
+];
+const ap = applyReviewerInputs(runCatalogCheck(apItems, catalog, vendors, { ...cfg, noteNotInCatalog: false }), [
+  inp({ si_item_id: 'a1', approved: true, approved_cost: 730 }),
+  inp({ si_item_id: 'a2', approved: true, approved_cost: '730.00' }),
+  inp({ si_item_id: 'a3', approved: true, approved_cost: 1200 }),
+  inp({ si_item_id: 'a4', approved: true, approved_cost: 730, confirm_requested: true }),
+], cfg);
+const apBy = (id: string) => ap.find((r) => r.siItemId === id);
+check('approved at the current cost → APPROVED, no note', apBy('a1')?.rule === 'APPROVED' && apBy('a1')?.note === null, JSON.stringify(apBy('a1')));
+check('cost changed since approval → checked again, marked stale',
+  apBy('a2')?.rule === 'COST_MISMATCH' && apBy('a2')?.approvalStale === true && !!apBy('a2')?.note, JSON.stringify(apBy('a2')));
+check('not-in-catalog line can be approved', apBy('a3')?.rule === 'APPROVED' && apBy('a3')?.note === null);
+check('approval wins over a confirm request', apBy('a4')?.rule === 'APPROVED' && apBy('a4')?.note === null);
 
 // ── 3. Real-data smoke: /Pricing catalog export × saved D-Tools payloads ─────
 const CAT = 'Pricing/DTools-Catalog-Update_Catalog_v1.csv';

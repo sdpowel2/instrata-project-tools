@@ -24,7 +24,8 @@ export type ReviewNoteRule =
   | 'COST_VS_CATALOG'
   | 'NOT_IN_CATALOG'
   | 'REVIEWED_PRICE'
-  | 'CONFIRM_PRICE';
+  | 'CONFIRM_PRICE'
+  | 'APPROVED';                          // reviewer approved the line as priced (no note)
 
 /** Reviewer input for one D-Tools line (dtools_review_line_inputs). */
 export interface ReviewLineInput {
@@ -35,6 +36,10 @@ export interface ReviewLineInput {
   confirm_requested: boolean;
   confirm_reason: string | null;
   reviewer_name: string | null;
+  approved?: boolean;                  // approved as priced (absent before the approvals migration)
+  approved_cost?: number | string | null;
+  approved_at?: string | null;
+  approved_by_name?: string | null;
 }
 
 /** Every product line on the project, as the function checked it. */
@@ -55,6 +60,8 @@ export interface ReviewLine {
   input: ReviewLineInput | null;
   change?: ReviewLineChange | null;    // what a send does to the field (older deploys: absent)
   previousNote?: string | null;        // what was in the field before
+  newerThanCatalog?: boolean;          // Priced From is the compared vendor, dated after the catalog price
+  approvalStale?: boolean;             // approved earlier, but the cost has changed since
 }
 
 /** What a send does to a line's Review Notes field. */
@@ -62,7 +69,7 @@ export type ReviewLineChange = 'new' | 'updated' | 'still_open' | 'cleared' | 'm
 
 /** Lines the pricing walkthrough covers: not in catalog, checked, and not handled yet. */
 export const isOutstanding = (l: ReviewLine) =>
-  !l.inCatalog && !l.skipped
+  !l.inCatalog && !l.skipped && l.rule !== 'APPROVED'
   && (l.input?.reviewed_cost == null || l.input.reviewed_cost === '')
   && !l.input?.confirm_requested;
 
@@ -279,6 +286,8 @@ export interface ReviewLineInputPatch {
   reviewed_on?: string | null;
   confirm_requested?: boolean;
   confirm_reason?: string | null;
+  approved?: boolean;
+  approved_cost?: number | null;       // the line's unit cost being approved
 }
 
 /** Create or update the reviewer input for one line. Reviewer name is stamped server-side. */

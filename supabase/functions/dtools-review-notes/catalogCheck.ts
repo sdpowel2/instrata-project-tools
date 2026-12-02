@@ -21,10 +21,22 @@
 //                       catalog's own cost.
 //   NOT_IN_CATALOG      Model isn't in the Project Tools catalog.
 //
+// Every cost note ends with what Priced From should read, from the catalog
+// price it was compared with: "... (-$32.50 / -5.6%) - Priced From: Biamp
+// Systems 06/30/2026." When the line's own Priced From is the same vendor with
+// a newer date than that catalog price, the note says so (`newerThanCatalog`).
+//
+// Matching a line to the catalog (in order): model = catalog model, line part
+// number = catalog part / model, model = catalog part number, then model =
+// catalog description for the same manufacturer (Biamp's SKU-numbered rows
+// carry the model name in the description). Case and spacing are ignored.
+//
 // Reviewer inputs (applyReviewerInputs, from dtools_review_line_inputs):
 //   REVIEWED_PRICE      Reviewer priced the line by hand; replaces the catalog note.
 //   CONFIRM_PRICE       Reviewer asked the IC to confirm the price; goes in front
 //                       of any other note on the line.
+//   APPROVED            Reviewer approved the line as priced: no note (an earlier
+//                       note is cleared). Lapses if the line's cost changes.
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -53,6 +65,10 @@ export interface CatalogProduct {
   aliases?: string | null;               // manufacturer aliases, "; "-separated
   cost: number | null;
   unit_of_measure?: string | null;
+  description?: string | null;           // Biamp SKU rows: the model name
+  priced_from?: string | null;           // catalog's own price source, e.g. "Biamp Systems 06/30/2026"
+  preferred_vendor?: string | null;
+  price_date?: string | null;            // YYYY-MM-DD
 }
 
 export interface VendorPrice {
@@ -62,6 +78,8 @@ export interface VendorPrice {
   promo_cost: number | null;
   effective_cost?: number | null;        // least(dealer, promo) — recomputed if absent
   uom?: string | null;
+  priced_from?: string | null;           // e.g. "Synnex 11/30/2026"
+  price_date?: string | null;            // YYYY-MM-DD
 }
 
 export interface CheckConfig {
@@ -105,7 +123,8 @@ export type RuleId =
   | 'COST_VS_CATALOG'
   | 'NOT_IN_CATALOG'
   | 'REVIEWED_PRICE'     // reviewer entered a price + source (item not in catalog)
-  | 'CONFIRM_PRICE';     // reviewer asked the IC to confirm the price
+  | 'CONFIRM_PRICE'      // reviewer asked the IC to confirm the price
+  | 'APPROVED';          // reviewer approved the line as priced (no note)
 
 export interface LineResult {
   siItemId: string;
@@ -120,6 +139,8 @@ export interface LineResult {
   rule: RuleId | null;                   // null = correct, no note
   note: string | null;                   // full note text incl. prefix, or null
   skipped?: string;                      // why the line wasn't checked
+  newerThanCatalog?: boolean;            // Priced From is the compared vendor, dated after its catalog price
+  approvalStale?: boolean;               // approved earlier, but the cost has changed since
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -141,20 +162,67 @@ export function normalizeVendor(s: string): string {
   return s.toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
+// A price date anywhere in Priced From: M/D[/Y] or M/YYYY, separated by / - . or
+// spaces ("Biamp 10 20 26", "Synnex 10 20 26 Per Pair"). It must stand alone
+// (end of text, or a space / punctuation after it), so "2/2026" isn't read as 2/20.
+const PF_MDY = /\(?\b(\d{1,2})[\/\-. ](\d{1,2})(?:[\/\-. ](\d{2,4}))?\)?(?=$|[\s,;:])/;
+const PF_MY = /\(?\b(\d{1,2})[\/\-. ](\d{4})\)?(?=$|[\s,;:])/;
+
+/** The first date in a Priced From value (full dates before month/year). */
+const firstDate = (s: string) => PF_MDY.exec(s) ?? PF_MY.exec(s);
+
 /**
- * Strip a trailing price date from a Priced From value.
- *   "Almo 2-12-26" → "Almo", "Crestron 3/11/26" → "Crestron",
- *   "Legrand 2/2026" → "Legrand", "Almo 11/30/2026" → "Almo", "LEGRAND" → "LEGRAND"
+ * The vendor in a Priced From value: the text before its date (or after it, if
+ * the date comes first). No date: the whole value.
+ *   "Almo 2-12-26" → "Almo", "Crestron 3/11/26" → "Crestron", "Biamp 10 20 26" → "Biamp",
+ *   "Synnex 10 20 26 Per Pair" → "Synnex", "Legrand 2/2026" → "Legrand", "LEGRAND" → "LEGRAND"
  */
 export function vendorFromPricedFrom(raw: string | null | undefined): string | null {
   const s = String(raw ?? '').trim();
   if (!s) return null;
-  const stripped = s
-    .replace(/\s*\(?\b\d{1,2}[\/\-.]\d{1,2}(?:[\/\-.]\d{2,4})?\)?\s*$/, '') // M/D[/Y]
-    .replace(/\s*\(?\b\d{1,2}[\/\-.]\d{4}\)?\s*$/, '')                    // M/YYYY
-    .trim();
-  return stripped || null;
+  const m = firstDate(s);
+  if (!m) return s;
+  const before = s.slice(0, m.index).trim();
+  const after = s.slice(m.index + m[0].length).trim();
+  return before || after || null;
 }
+
+/** The date in a Priced From value, as YYYY-MM-DD ("Biamp 10 20 26" → "2026-10-20"). */
+export function dateFromPricedFrom(raw: string | null | undefined): string | null {
+  const m = PF_MDY.exec(String(raw ?? '').trim());
+  if (!m || !m[3]) return null;                       // month/day with no year can't be compared
+  const [mo, d] = [Number(m[1]), Number(m[2])];
+  const y = m[3].length === 2 ? 2000 + Number(m[3]) : Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/** "2026-06-30" → "06/30/2026" (string math, no timezone shifts). */
+const isoToMdY = (iso: string | null | undefined) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso ?? ''));
+  return m ? `${m[2]}/${m[3]}/${m[1]}` : null;
+};
+
+/** What Priced From should read for a catalog vendor price. */
+function vendorSource(v: VendorPrice): string {
+  const pf = (v.priced_from ?? '').trim();
+  if (pf) return pf;
+  const d = isoToMdY(v.price_date);
+  return d ? `${v.vendor} ${d}` : v.vendor;
+}
+
+/** What Priced From should read for the catalog's own cost (no vendor rows), or null. */
+function catalogSource(p: CatalogProduct): string | null {
+  const pf = (p.priced_from ?? '').trim();
+  if (pf) return pf;
+  const vendor = (p.preferred_vendor ?? '').trim();
+  if (!vendor) return null;
+  const d = isoToMdY(p.price_date);
+  return d ? `${vendor} ${d}` : vendor;
+}
+
+/** Case- and spacing-insensitive key for matching models, part numbers and descriptions. */
+export const matchKey = (s: string | null | undefined) => String(s ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 
 /** Does the Priced From vendor name refer to this catalog vendor? */
 export function vendorMatches(pricedFrom: string, catalogVendor: string, aliases: Record<string, string>): boolean {
@@ -201,15 +269,23 @@ export function runCatalogCheck(
   const isMisc = (model: string, desc: string) =>
     /\bmisc(ellaneous)?\b.*\b(hardware|cables?|connectors?)\b/i.test(`${model} ${desc}`);
 
-  // Catalog index: model → products (several manufacturers can share a model).
+  // Catalog index: model / part / description → products (several manufacturers can share a model).
   const byModel = new Map<string, CatalogProduct[]>();
   const byPart = new Map<string, CatalogProduct[]>();
+  const byDesc = new Map<string, CatalogProduct[]>();
+  const add = (map: Map<string, CatalogProduct[]>, key: string, p: CatalogProduct) => {
+    if (key) map.set(key, [...(map.get(key) ?? []), p]);
+  };
   for (const p of catalog) {
-    const m = p.model_number.trim().toLowerCase();
-    byModel.set(m, [...(byModel.get(m) ?? []), p]);
-    const pn = (p.part_number ?? '').trim().toLowerCase();
-    if (pn) byPart.set(pn, [...(byPart.get(pn) ?? []), p]);
+    add(byModel, matchKey(p.model_number), p);
+    add(byPart, matchKey(p.part_number), p);
+    add(byDesc, matchKey(p.description), p);
   }
+  const sameMfr = (c: CatalogProduct, manufacturer: string) => {
+    const mfr = normalizeVendor(manufacturer);
+    return normalizeVendor(c.manufacturer) === mfr ||
+      (c.aliases ?? '').split(';').some((a) => normalizeVendor(a) === mfr);
+  };
   const vendorsByProduct = new Map<string, VendorPrice[]>();
   for (const v of vendorPricing) {
     vendorsByProduct.set(v.product_id, [...(vendorsByProduct.get(v.product_id) ?? []), v]);
@@ -247,18 +323,17 @@ export function runCatalogCheck(
     if (isMisc(model, String(it.Description ?? ''))) { results.push({ ...base, skipped: 'misc item' }); continue; }
     if (unitCost === null || unitCost <= 0) { results.push({ ...base, skipped: 'no unit cost' }); continue; }
 
-    // ── Resolve the catalog product ──
-    let candidates = byModel.get(model.toLowerCase()) ?? [];
-    if (candidates.length === 0) {
-      const pn = String(it.PartNumber ?? '').trim().toLowerCase();
-      if (pn) candidates = byPart.get(pn) ?? byModel.get(pn) ?? [];
-    }
+    // ── Resolve the catalog product (case and spacing ignored) ──
+    const mk = matchKey(model);
+    const pk = matchKey(it.PartNumber);
+    let candidates = byModel.get(mk) ?? [];
+    if (candidates.length === 0 && pk) candidates = byPart.get(pk) ?? byModel.get(pk) ?? [];
+    if (candidates.length === 0 && mk) candidates = byPart.get(mk) ?? [];
+    // Last resort: the catalog row's description is the model name (Biamp's SKU-numbered
+    // rows, e.g. 920-00438-00001 "AMP-A460H"). Only trusted for the same manufacturer.
+    if (candidates.length === 0 && mk) candidates = (byDesc.get(mk) ?? []).filter((c) => sameMfr(c, manufacturer));
     if (candidates.length > 1) {
-      const mfr = normalizeVendor(manufacturer);
-      const narrowed = candidates.filter((c) =>
-        normalizeVendor(c.manufacturer) === mfr ||
-        (c.aliases ?? '').split(';').some((a) => normalizeVendor(a) === mfr),
-      );
+      const narrowed = candidates.filter((c) => sameMfr(c, manufacturer));
       if (narrowed.length > 0) candidates = narrowed;
     }
     const product = candidates[0];
@@ -280,15 +355,28 @@ export function runCatalogCheck(
       .filter((x): x is { v: VendorPrice; cost: number } => x.cost !== null && x.cost > 0)
       .filter(({ v }) => !lineUom || !v.uom || v.uom.trim().toLowerCase() === lineUom);
 
+    // The line's own Priced From date, for "newer than the catalog" (null when it has no year).
+    const pfDate = dateFromPricedFrom(pricedFromRaw);
+    const newerThan = (catalogDate: string | null | undefined) =>
+      !!pfDate && !!catalogDate && pfDate > String(catalogDate).slice(0, 10);
+    const newerText = ` Line priced ${isoToMdY(pfDate)}, newer than this catalog price.`;
+    const variance = (cost: number, ref: number) => {
+      const d = cost - ref;
+      return `${signedMoney(d)} / ${signedPct((d / ref) * 100)}`;
+    };
+
     if (vendors.length === 0) {
       // No per-vendor pricing — fall back to the catalog's own cost.
       const catCost = toNum(product.cost);
       if (catCost !== null && catCost > 0 && !within(unitCost, catCost)) {
-        const d = unitCost - catCost;
-        results.push({
-          ...base, rule: 'COST_VS_CATALOG',
-          note: note(`Cost ${money(unitCost)} vs catalog ${money(catCost)} (${signedMoney(d)} / ${signedPct((d / catCost) * 100)}).`),
-        });
+        const src = catalogSource(product);
+        const sameVendor = !!pricedFromVendor && !!product.preferred_vendor &&
+          vendorMatches(pricedFromVendor, product.preferred_vendor, aliases);
+        const newer = sameVendor && newerThan(product.price_date);
+        let text = `Cost ${money(unitCost)} vs catalog ${money(catCost)} (${variance(unitCost, catCost)})` +
+          `${src ? ` - Priced From: ${src}` : ''}.`;
+        if (newer) text += newerText;
+        results.push({ ...base, rule: 'COST_VS_CATALOG', note: note(text), newerThanCatalog: newer || undefined });
       } else {
         results.push(base);
       }
@@ -304,6 +392,7 @@ export function runCatalogCheck(
     };
     base.cheapest = cheapest;
     const cheapestLabel = `${cheapest.vendor} ${money(cheapest.cost)}${cheapest.promo ? ' (promo)' : ''}`;
+    const bestSource = ` - Priced From: ${vendorSource(best.v)}`;
     const savings = (from: number) => {
       const d = cheapest.cost - from;
       return `${signedMoney(d)} / ${signedPct((d / from) * 100)}`;
@@ -319,12 +408,11 @@ export function runCatalogCheck(
       if (!cfg.noteMissingPricedFrom && !cheaper) { results.push(base); continue; }
       let text = 'Priced From is blank.';
       if (matchesSome) {
-        text += ` Cost ${money(unitCost)} matches ${matchesSome.v.vendor}.`;
-        if (cheaper) text += ` Cheapest: ${cheapestLabel} (${savings(unitCost)}).`;
+        text += ` Cost ${money(unitCost)} matches ${matchesSome.v.vendor} - Priced From: ${vendorSource(matchesSome.v)}.`;
+        if (cheaper) text += ` Cheapest: ${cheapestLabel} (${savings(unitCost)})${bestSource}.`;
       } else {
         // Matches no vendor: always show the catalog price, whether the line is above or below it.
-        const d = unitCost - cheapest.cost;
-        text += ` Cost ${money(unitCost)} vs catalog ${cheapestLabel} (${signedMoney(d)} / ${signedPct((d / cheapest.cost) * 100)}).`;
+        text += ` Cost ${money(unitCost)} vs catalog ${cheapestLabel} (${variance(unitCost, cheapest.cost)})${bestSource}.`;
       }
       results.push({
         ...base,
@@ -343,7 +431,7 @@ export function runCatalogCheck(
       if (worthIt(unitCost, cheapest.cost)) {
         results.push({
           ...base, rule: 'UNLISTED_VENDOR',
-          note: note(`Priced from ${pricedFromVendor} at ${money(unitCost)}. Cheaper in catalog: ${cheapestLabel} (${savings(unitCost)}).`),
+          note: note(`Priced from ${pricedFromVendor} at ${money(unitCost)}. Cheaper in catalog: ${cheapestLabel} (${savings(unitCost)})${bestSource}.`),
         });
       } else {
         results.push(base);
@@ -362,7 +450,7 @@ export function runCatalogCheck(
       if (cheaperElsewhere) {
         results.push({
           ...base, rule: 'CHEAPER_SOURCE',
-          note: note(`${own.v.vendor} ${money(unitCost)} matches catalog. Cheaper: ${cheapestLabel} (${savings(unitCost)}).`),
+          note: note(`${own.v.vendor} ${money(unitCost)} matches catalog. Cheaper: ${cheapestLabel} (${savings(unitCost)})${bestSource}.`),
         });
       } else {
         results.push(base);                               // correct — no note
@@ -371,12 +459,14 @@ export function runCatalogCheck(
     }
 
     // Cost doesn't match the Priced From vendor's catalog price.
-    const d = unitCost - own.cost;
-    let text = `Cost ${money(unitCost)} vs ${own.v.vendor} catalog ${money(own.cost)} (${signedMoney(d)} / ${signedPct((d / own.cost) * 100)}).`;
+    const newer = newerThan(own.v.price_date);
+    let text = `Cost ${money(unitCost)} vs ${own.v.vendor} catalog ${money(own.cost)} (${variance(unitCost, own.cost)})` +
+      ` - Priced From: ${vendorSource(own.v)}.`;
+    if (newer) text += newerText;
     if (cheapest.vendor !== own.v.vendor && worthIt(Math.min(unitCost, own.cost), cheapest.cost)) {
-      text += ` Cheapest: ${cheapestLabel}.`;
+      text += ` Cheapest: ${cheapestLabel}${bestSource}.`;
     }
-    results.push({ ...base, rule: 'COST_MISMATCH', note: note(text) });
+    results.push({ ...base, rule: 'COST_MISMATCH', note: note(text), newerThanCatalog: newer || undefined });
   }
 
   return results;
@@ -404,6 +494,8 @@ export interface ReviewerInput {
   confirm_requested: boolean | null;
   confirm_reason: string | null;
   reviewer_name: string | null;
+  approved?: boolean | null;             // reviewer approved the line as priced
+  approved_cost?: number | string | null; // the line's unit cost when approved
 }
 
 /** "2026-12-02" → "12/02/26" (string math, no timezone shifts). */
@@ -413,8 +505,11 @@ function shortDate(iso: string | null): string | null {
 }
 
 /**
- * Merge reviewer inputs into check results. A reviewed price replaces the
- * catalog note; a confirm request goes in front of whatever note the line has.
+ * Merge reviewer inputs into check results. An approval (at the line's current
+ * cost) means "priced correctly": no note, and any earlier note is cleared. If
+ * the cost has changed since, the approval lapses and the line is checked as
+ * usual (`approvalStale`). Otherwise a reviewed price replaces the catalog
+ * note, and a confirm request goes in front of whatever note the line has.
  * Applies to skipped lines too (e.g. a custom item with no cost), which then
  * count as checked.
  */
@@ -431,6 +526,15 @@ export function applyReviewerInputs(
   return results.map((r) => {
     const input = byId.get(r.siItemId);
     if (!input) return r;
+
+    let approvalStale: true | undefined;
+    if (input.approved) {
+      const at = toNum(input.approved_cost);
+      const sameCost = at === null ? r.unitCost === null : r.unitCost !== null && within(r.unitCost, at);
+      if (sameCost) return { ...r, skipped: undefined, rule: 'APPROVED', note: null };
+      approvalStale = true;                            // cost changed since approval: check it again
+    }
+
     const name = (input.reviewer_name ?? '').trim() || 'Reviewer';
     const reviewed = toNum(input.reviewed_cost);
     let body = strip(r.note);
@@ -457,7 +561,7 @@ export function applyReviewerInputs(
       rule = 'CONFIRM_PRICE';
     }
 
-    if (rule === r.rule && body === strip(r.note)) return r;
-    return { ...r, skipped: undefined, rule, note: `${cfg.notePrefix} ${body}`.trim() };
+    if (rule === r.rule && body === strip(r.note)) return approvalStale ? { ...r, approvalStale } : r;
+    return { ...r, skipped: undefined, rule, note: `${cfg.notePrefix} ${body}`.trim(), approvalStale };
   });
 }

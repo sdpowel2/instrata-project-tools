@@ -892,6 +892,23 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 - **Area** — what changed and why.
 -->
 
+### 2026-12-02 — Catalog Check: better matching, Priced From wording, Approve as priced
+
+Found on the first real review (Falchi, 26-NE-1579).
+
+- **Matching** — the check looked models up with exact-case `in (...)` queries.
+  - **Before:** "VOCIA MS-1E" missed "Vocia MS-1e", and Biamp's SKU-numbered catalog rows (model `920-00438-00001`, description "AMP-A460H") never matched the D-Tools model at all.
+  - **Now:** a new RPC `catalog_match(keys)` does an indexed lookup on upper-cased model, part number and short description. The check tries, in order: model, line part number, model vs catalog part number, then description, which is only trusted when the manufacturer is the same.
+  - **Effect on Falchi:** 4 of its 6 unmatched Biamp models now match (14 of 17 lines), plus one HP part. TesiraFORTE X 400 and DAN VT really aren't in the catalog. Crestron SW-XIOC-EM isn't either; only the PREMIUM licences are.
+- **Priced From dates** — "Biamp 10 20 26" kept its date, so the vendor never matched. Dates separated by spaces now parse, and the vendor is the text before the first date wherever it sits ("Synnex 10 20 26 Per Pair" → Synnex).
+- **Note wording** — every cost note ends with what Priced From should read, from the catalog price it was compared with. Example: "Cost $545.00 vs Biamp Systems catalog $577.50 (-$32.50 / -5.6%) - Priced From: Biamp Systems 06/30/2026." When the line's Priced From is the same vendor with a newer date, the note adds "Line priced 10/20/2026, newer than this catalog price." The panel also tags those lines "Priced after catalog".
+- **Approve as priced** — on any flagged line in the panel, and in the walkthrough.
+  - An approved line gets no note, and an earlier note is cleared on the next send. This covers ADI pricing the catalog doesn't have yet.
+  - The approval stores the unit cost it was given at. If the cost changes, it lapses and the line is checked again; the panel says so.
+  - Undo is available. The PDF counts approved lines as done.
+- **Migration** `add_dtools_review_approvals.sql`: approval columns on `dtools_review_line_inputs` (approved, approved_cost, approved_at, approved_by_name, stamped by the reviewer trigger), the upper-case expression indexes, and `catalog_match`. The function falls back to exact lookups if the RPC is missing.
+- **Tests:** `node scripts/verify-catalog-check.mts` has new cases for dates, matching, wording and approvals.
+
 ### 2026-12-02 — Supabase moved to Pro + Small compute; catalog search indexed
 
 - **Outage** — Supabase was on the free plan's Nano server (up to 0.5 GB of memory). The database was using about 1.6 GB and had been swapping steadily for at least a day. On 2026-12-02 that, plus heavy catalog reads, drained its disk IO budget. The database stopped accepting connections: pooler checkout and login timeouts, and API 522s from 10:57. A Catalog Check send at 10:57 never reached the function, so nothing went to D-Tools.

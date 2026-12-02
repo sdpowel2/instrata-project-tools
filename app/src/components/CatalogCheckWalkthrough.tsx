@@ -3,13 +3,14 @@
  * through each line the catalog can't price, one at a time.
  *   Save & next   → reviewed price (price + source + date) for that line
  *   Ask IC        → "Please Confirm Price" request instead (custom DVLED, quote in a folder…)
+ *   Approve       → the quoted cost is right as it stands (e.g. ADI pricing the catalog lacks); no note
  *   Skip          → leave the line for now, go to the next one
  *   Finish later  → close; everything left stays on the main panel
  * Saves go straight to dtools_review_line_inputs; the panel re-runs the check
  * once when the walkthrough closes (not after every item — a run takes seconds).
  */
 import { useEffect, useRef, useState } from 'react';
-import { CheckCircle2, HelpCircle, Loader2, SkipForward, Tag } from 'lucide-react';
+import { CheckCircle2, HelpCircle, Loader2, SkipForward, Tag, ThumbsUp } from 'lucide-react';
 import { Modal } from './Modal';
 import { saveReviewLineInput, type ReviewLine } from '../lib/dtools/reviewNotes';
 
@@ -21,7 +22,7 @@ const todayIso = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-type Tally = { priced: number; confirm: number; skipped: number };
+type Tally = { priced: number; confirm: number; approved: number; skipped: number };
 
 export function CatalogCheckWalkthrough({
   open, projectId, items, onClose,
@@ -32,7 +33,7 @@ export function CatalogCheckWalkthrough({
   onClose: (changed: boolean) => void;
 }) {
   const [idx, setIdx] = useState(0);
-  const [tally, setTally] = useState<Tally>({ priced: 0, confirm: 0, skipped: 0 });
+  const [tally, setTally] = useState<Tally>({ priced: 0, confirm: 0, approved: 0, skipped: 0 });
   const [price, setPrice] = useState('');
   const [source, setSource] = useState('');
   const [date, setDate] = useState(todayIso());
@@ -46,7 +47,7 @@ export function CatalogCheckWalkthrough({
   useEffect(() => {
     if (!open) return;
     setIdx(0);
-    setTally({ priced: 0, confirm: 0, skipped: 0 });
+    setTally({ priced: 0, confirm: 0, approved: 0, skipped: 0 });
     setSource('');
   }, [open]);
 
@@ -62,7 +63,7 @@ export function CatalogCheckWalkthrough({
 
   const done = idx >= items.length;
   const line = items[idx];
-  const changed = tally.priced + tally.confirm > 0;
+  const changed = tally.priced + tally.confirm + tally.approved > 0;
   const close = () => onClose(changed);
 
   const next = (k: keyof Tally) => {
@@ -107,6 +108,24 @@ export function CatalogCheckWalkthrough({
     }
   };
 
+  /** The quoted cost is right as it stands: approve at this cost, no note. */
+  const approve = async () => {
+    if (!line) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      await saveReviewLineInput(projectId, line.siItemId, {
+        manufacturer: line.manufacturer, model: line.model,
+        approved: true, approved_cost: line.unitCost, confirm_requested: false, confirm_reason: null,
+      });
+      next('approved');
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const onEnter = (fn: () => void) => (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !busy) { e.preventDefault(); fn(); }
   };
@@ -118,7 +137,7 @@ export function CatalogCheckWalkthrough({
           <CheckCircle2 size={36} className="mx-auto mb-3 text-green-500" />
           <p className="text-sm font-medium text-text-primary">All {items.length} item{items.length === 1 ? '' : 's'} reviewed</p>
           <p className="text-sm text-text-secondary mt-1">
-            {tally.priced} priced · {tally.confirm} sent for confirmation · {tally.skipped} skipped
+            {tally.priced} priced · {tally.approved} approved · {tally.confirm} sent for confirmation · {tally.skipped} skipped
           </p>
           {tally.skipped > 0 && (
             <p className="text-xs text-text-secondary mt-2">Skipped items stay on the main page to price later.</p>
@@ -132,7 +151,7 @@ export function CatalogCheckWalkthrough({
           {/* Position */}
           <div className="flex items-center justify-between text-xs text-text-secondary mb-1.5">
             <span>Item {idx + 1} of {items.length}</span>
-            <span>{tally.priced} priced · {tally.confirm} confirm · {tally.skipped} skipped</span>
+            <span>{tally.priced} priced · {tally.approved} approved · {tally.confirm} confirm · {tally.skipped} skipped</span>
           </div>
           <div className="h-1.5 bg-surface rounded-full overflow-hidden mb-5">
             <div className="h-full bg-orange transition-all duration-300" style={{ width: `${(idx / items.length) * 100}%` }} />
@@ -220,6 +239,14 @@ export function CatalogCheckWalkthrough({
                 className="flex items-center gap-1.5 text-sm px-3 py-1.5 border border-border rounded-lg hover:bg-surface disabled:opacity-50"
               >
                 <SkipForward size={13} /> Skip
+              </button>
+              <button
+                onClick={approve}
+                disabled={busy}
+                title={`The quoted ${money(line.unitCost)} is correct as priced (no note to the IC)`}
+                className="flex items-center gap-1.5 text-sm px-3 py-1.5 border border-green-300 text-green-700 rounded-lg hover:bg-green-50 disabled:opacity-50"
+              >
+                <ThumbsUp size={13} /> Approve as priced
               </button>
               {asking ? (
                 <button

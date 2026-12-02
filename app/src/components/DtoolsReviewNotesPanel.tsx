@@ -7,6 +7,8 @@
  *     "Catalog price not found. <name> priced at $X from <source> on <date>."
  *   • press "Please Confirm Price" on any line → note asking the IC to send the
  *     quote / registration (custom DVLED, suspiciously low vendor pricing, …)
+ *   • approve a flagged line as priced (e.g. ADI pricing the catalog lacks) →
+ *     no note, and an earlier note is cleared; lapses if the cost changes
  *   • send the notes to the SI Review Notes field (CF14). Cost/price never change.
  *
  * "Run check" streams real progress (D-Tools fetch → catalog match → check),
@@ -16,7 +18,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, Circle, Download, HelpCircle, ListChecks, Loader2, RefreshCw, Send, Tag, X,
+  AlertCircle, CheckCircle2, Circle, Clock, Download, HelpCircle, ListChecks, Loader2, RefreshCw, Send, Tag, ThumbsUp, X,
 } from 'lucide-react';
 import {
   previewReviewNotesWithProgress, sendReviewNotes, reviewNotesStatus, saveReviewLineInput, deleteReviewLineInput,
@@ -35,6 +37,7 @@ const RULE_CHIP: Record<ReviewNoteRule, { label: string; cls: string }> = {
   NOT_IN_CATALOG:      { label: 'Not in catalog',        cls: 'bg-slate-100 text-slate-700' },
   REVIEWED_PRICE:      { label: 'Reviewed price',        cls: 'bg-blue-100 text-blue-700' },
   CONFIRM_PRICE:       { label: 'Confirm price',         cls: 'bg-purple-100 text-purple-700' },
+  APPROVED:            { label: 'Approved',              cls: 'bg-green-100 text-green-700' },
 };
 
 const money = (n: number | null | undefined) =>
@@ -45,8 +48,8 @@ const todayIso = () => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-/** A line needs the reviewer: it gets a note, or the catalog can't price it. */
-const needsAttention = (l: ReviewLine) => !!l.note || (!l.inCatalog && !l.skipped);
+/** A line needs the reviewer: it gets a note, or the catalog can't price it (and it isn't approved). */
+const needsAttention = (l: ReviewLine) => l.rule !== 'APPROVED' && (!!l.note || (!l.inCatalog && !l.skipped));
 
 export function DtoolsReviewNotesPanel({
   projectId, linked, isAdmin, projectNumber, projectName,
@@ -125,7 +128,8 @@ export function DtoolsReviewNotesPanel({
   const s = result?.summary;
   const pendingWrites = (s?.notesToSet ?? 0) + (s?.notesToClear ?? 0);
   const confirmCount = lines.filter((l) => l.rule === 'CONFIRM_PRICE').length;
-  const unpricedCount = lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost).length;
+  const unpricedCount = lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost && l.rule !== 'APPROVED').length;
+  const approvedCount = lines.filter((l) => l.rule === 'APPROVED').length;
   const outstanding = useMemo(() => lines.filter(isOutstanding), [lines]);
 
   const send = async () => {
@@ -224,6 +228,7 @@ export function DtoolsReviewNotesPanel({
           <Stat value={lines.filter((l) => l.note).length} label="with notes" color="text-amber-600" />
           <Stat value={confirmCount} label="confirm requests" color="text-purple-600" />
           <Stat value={unpricedCount} label="not in catalog, unpriced" color="text-slate-600" />
+          {approvedCount > 0 && <Stat value={approvedCount} label="approved" color="text-green-700" />}
           {isAdmin && outstanding.length > 0 && !running && (
             <button
               onClick={() => setWalkItems(outstanding)}
@@ -392,7 +397,9 @@ function LineCard({
 
   const confirmOn = !!input?.confirm_requested;
   const hasReviewedPrice = input?.reviewed_cost != null && input.reviewed_cost !== '';
-  const canPrice = isAdmin && !line.inCatalog;
+  const approved = line.rule === 'APPROVED';
+  const canPrice = isAdmin && !line.inCatalog && !approved;
+  const canApprove = isAdmin && needsAttention(line);
   const snapshot = { manufacturer: line.manufacturer, model: line.model };
 
   const act = async (fn: () => Promise<void>) => {
@@ -431,6 +438,20 @@ function LineCard({
   const saveReason = () => act(() =>
     saveReviewLineInput(projectId, line.siItemId, { confirm_reason: reason.trim() || null }));
 
+  /** Priced correctly as quoted: no note (an earlier one is cleared); lapses if the cost changes. */
+  const approve = () => act(() =>
+    saveReviewLineInput(projectId, line.siItemId, {
+      ...snapshot, approved: true, approved_cost: line.unitCost, confirm_requested: false, confirm_reason: null,
+    }));
+
+  const unapprove = () => act(async () => {
+    if (hasReviewedPrice) {
+      await saveReviewLineInput(projectId, line.siItemId, { approved: false });
+    } else {
+      await deleteReviewLineInput(projectId, line.siItemId);
+    }
+  });
+
   const removeConfirm = () => act(async () => {
     if (hasReviewedPrice) {
       await saveReviewLineInput(projectId, line.siItemId, { confirm_requested: false, confirm_reason: null });
@@ -454,13 +475,31 @@ function LineCard({
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium text-text-primary">{line.manufacturer} {line.model}</span>
             <span className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${chip.cls}`}>{chip.label}</span>
+            {line.newerThanCatalog && !approved && (
+              <span
+                className="text-[11px] px-1.5 py-0.5 rounded font-medium bg-sky-100 text-sky-800 flex items-center gap-1"
+                title="Priced From is the same vendor, dated after the catalog's price. The quote may be right and the catalog out of date."
+              >
+                <Clock size={10} /> Priced after catalog
+              </span>
+            )}
           </div>
           <div className="text-xs text-text-secondary mt-0.5">
             {[line.location, line.quantity ? `Qty ${line.quantity}` : null, `Cost ${money(line.unitCost)}`,
               `Priced From: ${line.pricedFrom || 'blank'}`].filter(Boolean).join(' · ')}
           </div>
         </div>
-        {isAdmin && !confirmOn && (
+        {canApprove && (
+          <button
+            onClick={approve}
+            disabled={busy}
+            title="The quoted cost is correct as priced. No note goes to the IC, and an earlier note is cleared on the next send."
+            className="flex items-center gap-1.5 text-xs px-3 py-1.5 border border-green-300 text-green-700 rounded-lg hover:bg-green-50 disabled:opacity-50 transition-colors"
+          >
+            <ThumbsUp size={12} /> Approve as priced
+          </button>
+        )}
+        {isAdmin && !confirmOn && !approved && (
           <button
             onClick={requestConfirm}
             disabled={busy}
@@ -471,6 +510,29 @@ function LineCard({
         )}
         {busy && <Loader2 size={14} className="animate-spin text-text-secondary mt-1" />}
       </div>
+
+      {/* Approved as priced */}
+      {approved && (
+        <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
+          <span className="text-green-700 font-medium flex items-center gap-1">
+            <ThumbsUp size={11} /> Approved at {money(line.unitCost)}
+            {input?.approved_by_name ? ` by ${input.approved_by_name}` : ''}
+            {input?.approved_at ? ` on ${new Date(input.approved_at).toLocaleDateString()}` : ''}
+          </span>
+          <span className="text-text-secondary">No note goes to the IC.</span>
+          {isAdmin && (
+            <button onClick={unapprove} disabled={busy} className="flex items-center gap-1 px-2 py-0.5 border border-border rounded hover:bg-surface disabled:opacity-50">
+              <X size={11} /> Undo
+            </button>
+          )}
+        </div>
+      )}
+      {line.approvalStale && (
+        <div className="mt-2 text-xs text-amber-700">
+          Approved earlier at {money(typeof input?.approved_cost === 'string' ? parseFloat(input.approved_cost) : input?.approved_cost ?? null)};
+          the cost is now {money(line.unitCost)}, so it was checked again.
+        </div>
+      )}
 
       {/* The note SI will get */}
       {line.note && (

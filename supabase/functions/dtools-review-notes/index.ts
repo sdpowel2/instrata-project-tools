@@ -123,22 +123,38 @@ async function loadCatalog(supabase: SupabaseClient, items: DtoolsItem[]) {
     }
   }
   const keyList = [...keys];
-  const cols = 'id, manufacturer, model_number, part_number, aliases, cost, unit_of_measure';
-  const byModel = await chunked(keyList, 150, async (chunk) => {
-    const { data, error } = await supabase.from('product_catalog').select(cols).in('model_number', chunk);
-    if (error) throw new Error(`product_catalog: ${error.message}`);
-    return (data ?? []) as CatalogProduct[];
-  });
-  const byPart = await chunked(keyList, 150, async (chunk) => {
-    const { data, error } = await supabase.from('product_catalog').select(cols).in('part_number', chunk);
-    if (error) throw new Error(`product_catalog: ${error.message}`);
-    return (data ?? []) as CatalogProduct[];
-  });
-  const catalog = [...new Map([...byModel, ...byPart].map((p) => [p.id, p])).values()];
+
+  // Case-insensitive lookup on model, part number and short description (catalog_match).
+  let catalog: CatalogProduct[];
+  const upperKeys = [...new Set(keyList.map((k) => k.toUpperCase()))];
+  try {
+    const found = await chunked(upperKeys, 200, async (chunk) => {
+      const { data, error } = await supabase.rpc('catalog_match', { keys: chunk });
+      if (error) throw new Error(error.message);
+      return (data ?? []) as CatalogProduct[];
+    });
+    catalog = [...new Map(found.map((p) => [p.id, p])).values()];
+  } catch (e) {
+    // catalog_match not migrated yet: exact-case lookups, as before.
+    console.warn('[review-notes] catalog_match unavailable, using exact lookups:', e);
+    const cols = 'id, manufacturer, model_number, part_number, aliases, cost, unit_of_measure, description, priced_from, preferred_vendor, price_date';
+    const byModel = await chunked(keyList, 150, async (chunk) => {
+      const { data, error } = await supabase.from('product_catalog').select(cols).in('model_number', chunk);
+      if (error) throw new Error(`product_catalog: ${error.message}`);
+      return (data ?? []) as CatalogProduct[];
+    });
+    const byPart = await chunked(keyList, 150, async (chunk) => {
+      const { data, error } = await supabase.from('product_catalog').select(cols).in('part_number', chunk);
+      if (error) throw new Error(`product_catalog: ${error.message}`);
+      return (data ?? []) as CatalogProduct[];
+    });
+    catalog = [...new Map([...byModel, ...byPart].map((p) => [p.id, p])).values()];
+  }
+
   const vendorPricing = await chunked(catalog.map((p) => p.id), 150, async (chunk) => {
     const { data, error } = await supabase
       .from('product_vendor_pricing')
-      .select('product_id, vendor, dealer_cost, promo_cost, effective_cost, uom')
+      .select('product_id, vendor, dealer_cost, promo_cost, effective_cost, uom, priced_from, price_date')
       .in('product_id', chunk);
     if (error) throw new Error(`product_vendor_pricing: ${error.message}`);
     return (data ?? []) as VendorPrice[];
@@ -205,7 +221,7 @@ async function runCheck(
   // Reviewer inputs from the Auto-Review page (reviewed prices, confirm requests).
   const { data: inputRows, error: inputErr } = await supabase
     .from('dtools_review_line_inputs')
-    .select('si_item_id, reviewed_cost, reviewed_source, reviewed_on, confirm_requested, confirm_reason, reviewer_name')
+    .select('*')   // incl. approved / approved_cost / approved_at / approved_by_name once migrated
     .eq('project_id', projectId);
   if (inputErr) throw new Error(`Reviewer inputs: ${inputErr.message}`);
   const inputs = (inputRows ?? []) as ReviewerInput[];
@@ -278,6 +294,8 @@ async function runCheck(
       input: inputById.get(r.siItemId) ?? null,
       change: changeById.get(r.siItemId)?.change ?? null,
       previousNote: changeById.get(r.siItemId)?.previousNote ?? null,
+      newerThanCatalog: r.newerThanCatalog ?? false,
+      approvalStale: r.approvalStale ?? false,
     };
   });
   finish('check', `${summary.linesChecked} checked, ${plural(notes.length, 'note')}`);

@@ -43,6 +43,7 @@ const FINDING: Record<ReviewNoteRule, { label: string; color: RGB }> = {
   NOT_IN_CATALOG:      { label: 'Not in catalog',        color: MID_GRAY },
   REVIEWED_PRICE:      { label: 'Reviewed price',        color: BLUE },
   CONFIRM_PRICE:       { label: 'Confirm price',         color: PURPLE },
+  APPROVED:            { label: 'Approved as priced',    color: GREEN },
 };
 
 const usd = (n: number | null | undefined) =>
@@ -57,8 +58,8 @@ function statusOf(l: ReviewLine): { label: string; color: RGB } {
   return { label: 'OK', color: GREEN };
 }
 
-/** Lines that need someone to do something. */
-const needsAction = (l: ReviewLine) => !!l.note || (!l.inCatalog && !l.skipped);
+/** Lines that need someone to do something (approved lines don't). */
+const needsAction = (l: ReviewLine) => l.rule !== 'APPROVED' && (!!l.note || (!l.inCatalog && !l.skipped));
 
 /** Dollars saved by buying at the cheapest catalog vendor, for lines flagged on cost. */
 function savingsOf(l: ReviewLine): number {
@@ -256,10 +257,10 @@ export async function exportCatalogCheckPDF(
   const savings = lines.reduce((s, l) => s + savingsOf(l), 0);
   const tiles: { value: string; label: string; color: RGB }[] = [
     { value: String(result.summary.linesChecked), label: 'Lines checked', color: NAVY },
-    { value: String(lines.filter((l) => !l.rule && l.inCatalog && !l.skipped).length), label: 'Match the catalog', color: GREEN },
+    { value: String(lines.filter((l) => (!l.rule && l.inCatalog && !l.skipped) || l.rule === 'APPROVED').length), label: 'Match or approved', color: GREEN },
     { value: String(actionLines.length), label: 'Need attention', color: AMBER },
     { value: String(lines.filter((l) => l.rule === 'CONFIRM_PRICE').length), label: 'Price confirmations', color: PURPLE },
-    { value: String(lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost && !l.input?.confirm_requested).length), label: 'Not in catalog, unpriced', color: MID_GRAY },
+    { value: String(lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost && !l.input?.confirm_requested && l.rule !== 'APPROVED').length), label: 'Not in catalog, unpriced', color: MID_GRAY },
     { value: usd(quotedCost), label: 'Quoted product cost', color: NAVY },
     { value: usd(savings), label: 'Potential savings', color: savings > 0 ? GREEN : MID_GRAY },
   ];
