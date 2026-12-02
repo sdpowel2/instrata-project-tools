@@ -131,7 +131,7 @@ export function ProjectWiki() {
       ) : (
         <>
           <div className="grid grid-cols-3 gap-5 mb-5">
-            <div className="col-span-2 space-y-5">
+            <div className="col-span-2 flex flex-col gap-5">
               <ContextCard
                 wiki={wiki}
                 canEdit={canEdit}
@@ -275,7 +275,7 @@ function ContextCard({ wiki, canEdit, onSave }: { wiki: WikiRecord | null; canEd
   };
 
   return (
-    <div className="bg-white border border-border rounded-xl shadow-sm h-full">
+    <div className="bg-white border border-border rounded-xl shadow-sm flex-1">
       <div className="px-5 py-3.5 border-b border-border flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <h2 className="text-base font-semibold text-navy m-0">Project context</h2>
