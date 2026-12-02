@@ -35,6 +35,9 @@ verify_jwt = true
 [functions.dtools-project-lookup]
 verify_jwt = true
 
+[functions.dtools-review-notes]
+verify_jwt = true
+
 [functions.email-triage]
 verify_jwt = true
 
