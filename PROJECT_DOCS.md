@@ -892,6 +892,15 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 - **Area** — what changed and why.
 -->
 
+### 2026-12-02 — Supabase moved to Pro + Small compute; catalog search indexed
+
+- **Outage** — Supabase was on the free plan's Nano server (up to 0.5 GB of memory). The database was using about 1.6 GB and had been swapping steadily for at least a day. On 2026-12-02 that, plus heavy catalog reads, drained its disk IO budget. The database stopped accepting connections: pooler checkout and login timeouts, and API 522s from 10:57. A Catalog Check send at 10:57 never reached the function, so nothing went to D-Tools.
+- **Fix** — Seth moved the org to Pro and the project to **Small** compute (2 GB), about $30 a month: $25 plan + $15 compute − $10 credit. Swap fell to almost nothing. The paused MidiBored project is in the same org; restoring it would add compute cost.
+- **Catalog search** — `search_catalog`'s NOT EXISTS / NOT ILIKE filter read all 111k rows (48 MB) on every search, about 0.8 s each. `add_catalog_search_trgm.sql` (applied 2026-12-02):
+  - adds pg_trgm and a GIN trigram index over manufacturer + model + part number + aliases + description;
+  - rewrites the filter: the longest word goes through the index, then every word must appear in the joined text.
+  - **Results:** identical to before on 7 sample searches (totals and first page). Time per search: crestron 821 → 34 ms, shure mxa920 810 → 3 ms, hdmi cable 6ft 863 → 134 ms. Words under 3 letters (e.g. "tv") can't narrow through a trigram index, so they still read the whole index, at about 0.5 s.
+
 ### 2026-12-02 — Catalog Check review history
 
 - **Review history** — each send to D-Tools is now kept as a review. "Review history" at the bottom of the D-Tools Catalog Check panel (`CatalogCheckHistory.tsx`) has a dropdown of reviews, e.g. "Review #2 · Dec 4, 2026 · Seth Powell · 1 new, 2 cleared". The selected review shows:
