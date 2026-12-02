@@ -1,9 +1,9 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { useParams } from 'react-router-dom';
 import {
   AlertTriangle, CheckCircle2, MinusCircle, MessageSquare, ChevronDown,
   ChevronUp, Clock, RefreshCw, ThumbsUp, AlertCircle, Info, Loader2,
-  Upload, FileSpreadsheet, ScanLine, Send,
+  ScanLine, Send,
 } from 'lucide-react';
 import { useStore } from '../store';
 import { useAuth } from '../contexts/AuthContext';
@@ -214,52 +214,6 @@ export function FlagCard({
   );
 }
 
-// ─── Shared CSV Drop Zone ─────────────────────────────────────────────────────
-
-function CsvDropZone({
-  dragOver, busy, emptyLabel, fileInputRef, onDragOver, onDragLeave, onDrop, onChange,
-}: {
-  dragOver:     boolean;
-  busy:         boolean;
-  emptyLabel:   string;
-  fileInputRef: React.RefObject<HTMLInputElement | null>;
-  onDragOver:   () => void;
-  onDragLeave:  () => void;
-  onDrop:       (file: File) => void;
-  onChange:     (file: File) => void;
-}) {
-  return (
-    <div
-      onDragOver={e => { e.preventDefault(); onDragOver(); }}
-      onDragLeave={onDragLeave}
-      onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files?.[0]; if (f) onDrop(f); }}
-      onClick={() => !busy && fileInputRef.current?.click()}
-      className={`relative border-2 border-dashed rounded-xl px-6 py-5 flex items-center gap-4 cursor-pointer transition-colors ${
-        dragOver ? 'border-navy bg-navy/5' : 'border-border hover:border-navy/40 hover:bg-surface/50'
-      } ${busy ? 'pointer-events-none opacity-60' : ''}`}
-    >
-      <input
-        ref={fileInputRef}
-        type="file"
-        accept=".csv"
-        className="hidden"
-        onChange={e => { const f = e.target.files?.[0]; if (f) onChange(f); }}
-      />
-      {busy
-        ? <Loader2 size={22} className="text-navy animate-spin flex-shrink-0" />
-        : <FileSpreadsheet size={22} className={`flex-shrink-0 ${dragOver ? 'text-navy' : 'text-text-secondary/50'}`} />
-      }
-      <div>
-        <p className="text-sm font-medium text-text-primary">
-          {busy ? 'Processing CSV — running rules engine & rebuilding BoM…' : emptyLabel}
-        </p>
-        {!busy && <p className="text-xs text-text-secondary mt-0.5">Drag & drop or click to browse · .csv files only</p>}
-      </div>
-      {!busy && <Upload size={16} className="ml-auto text-text-secondary/40 flex-shrink-0" />}
-    </div>
-  );
-}
-
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export function AutoReviewPage() {
@@ -270,19 +224,11 @@ export function AutoReviewPage() {
   const updateRunStatus = useStore(s => s.updateRunStatus);
   const updateFlagStatus = useStore(s => s.updateFlagStatus);
   const fetchProjectFlags = useStore(s => s.fetchProjectFlags);
-  const createReviewRunFromCsv = useStore(s => s.createReviewRunFromCsv);
 
   const [flags, setFlags] = useState<ReviewFlag[]>([]);
   const [csvRows, setCsvRows] = useState<CsvRow[]>([]);
   const [loadingFlags, setLoadingFlags] = useState(false);
   const [updatingRun, setUpdatingRun] = useState(false);
-
-  // ── CSV Upload state ───────────────────────────────────────────────────────
-  const [uploadDragOver, setUploadDragOver] = useState(false);
-  const [uploading, setUploading]           = useState(false);
-  const [uploadResult, setUploadResult]     = useState<{ flagCount: number } | null>(null);
-  const [uploadError, setUploadError]       = useState<string | null>(null);
-  const fileInputRef                        = useRef<HTMLInputElement>(null);
 
   // Get all runs for this project, most recent first
   const projectRuns = reviewRuns
@@ -325,6 +271,8 @@ export function AutoReviewPage() {
     if (isAdmin && latestRun.status === 'submitted_for_review') {
       updateRunStatus(latestRun.id, 'in_review', session?.user?.id);
     }
+    // Loads the run's flags from Supabase; the loading spinner is set first.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     loadFlags(latestRun.id);
   }, [latestRun?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -357,31 +305,6 @@ export function AutoReviewPage() {
     }
     setUpdatingRun(false);
   };
-
-  // ── CSV Upload ─────────────────────────────────────────────────────────────
-  const handleCsvFile = useCallback(async (file: File) => {
-    if (!projectId) return;
-    if (!file.name.toLowerCase().endsWith('.csv')) {
-      setUploadError('Please upload a .csv file.');
-      return;
-    }
-    setUploadError(null);
-    setUploadResult(null);
-    setUploading(true);
-    try {
-      const csvText = await file.text();
-      const result  = await createReviewRunFromCsv(projectId, csvText);
-      setUploadResult({ flagCount: result.flagCount });
-      // Parse CSV rows locally (skip re-fetching snapshot we just uploaded)
-      setCsvRows(parseCsv(csvText).map(mapRow));
-      await loadFlags(result.runId);
-    } catch (err: any) {
-      setUploadError(err?.message ?? 'Failed to process CSV. Please try again.');
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  }, [projectId, createReviewRunFromCsv, loadFlags]);
 
   // ── Counts ────────────────────────────────────────────────────────────────
   const counts = {
@@ -423,41 +346,6 @@ export function AutoReviewPage() {
         {projectId && (
           <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} projectNumber={project?.number} projectName={project?.name} />
         )}
-        {/* Still show upload section even when no runs exist yet */}
-        {isAdmin && (
-          <div className="mb-5">
-            <h2 className="text-sm font-semibold text-text-secondary uppercase tracking-wider mb-2">
-              Upload D-Tools Export
-            </h2>
-            <CsvDropZone
-              dragOver={uploadDragOver}
-              busy={uploading}
-              emptyLabel="Upload D-Tools CSV to start the first review run"
-              fileInputRef={fileInputRef}
-              onDragOver={() => setUploadDragOver(true)}
-              onDragLeave={() => setUploadDragOver(false)}
-              onDrop={file => { setUploadDragOver(false); handleCsvFile(file); }}
-              onChange={handleCsvFile}
-            />
-            {uploadResult && !uploading && (
-              <div className="mt-2 flex items-center gap-2 text-sm text-green-700 bg-green-50 border border-green-200 rounded-lg px-4 py-2">
-                <CheckCircle2 size={15} />
-                Review run created — <span className="font-semibold">{uploadResult.flagCount} flag{uploadResult.flagCount !== 1 ? 's' : ''}</span> generated. BoM rebuilt.
-              </div>
-            )}
-            {uploadError && (
-              <div className="mt-2 flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-4 py-2">
-                <AlertCircle size={15} />
-                {uploadError}
-              </div>
-            )}
-          </div>
-        )}
-        <EmptyReviewState message={
-          isAdmin
-            ? 'No review runs yet. Upload the D-Tools CSV export above to run the first review and build the project BoM.'
-            : 'No review has been run on this project yet. A manager will upload the D-Tools CSV to begin the review process.'
-        } />
       </div>
     );
   }
@@ -471,39 +359,6 @@ export function AutoReviewPage() {
 
       {projectId && (
         <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} projectNumber={project?.number} projectName={project?.name} />
-      )}
-
-      {/* ── CSV Upload (admin only) ───────────────────────────────────────── */}
-      {isAdmin && (
-        <div className="mb-5">
-          <h2 className="text-sm font-semibold text-text-secondary uppercase tracking-wider mb-2">
-            Upload D-Tools Export
-          </h2>
-          <CsvDropZone
-            dragOver={uploadDragOver}
-            busy={uploading}
-            emptyLabel={uploadDragOver ? 'Drop the CSV here' : 'Upload revised D-Tools CSV to start a new review run'}
-            fileInputRef={fileInputRef}
-            onDragOver={() => setUploadDragOver(true)}
-            onDragLeave={() => setUploadDragOver(false)}
-            onDrop={file => { setUploadDragOver(false); handleCsvFile(file); }}
-            onChange={handleCsvFile}
-          />
-
-          {/* Upload result / error */}
-          {uploadResult && !uploading && (
-            <div className="mt-2 flex items-center gap-2 text-sm text-green-700 bg-green-50 border border-green-200 rounded-lg px-4 py-2">
-              <CheckCircle2 size={15} />
-              Review run created — <span className="font-semibold">{uploadResult.flagCount} flag{uploadResult.flagCount !== 1 ? 's' : ''}</span> generated. BoM rebuilt.
-            </div>
-          )}
-          {uploadError && (
-            <div className="mt-2 flex items-center gap-2 text-sm text-red-700 bg-red-50 border border-red-200 rounded-lg px-4 py-2">
-              <AlertCircle size={15} />
-              {uploadError}
-            </div>
-          )}
-        </div>
       )}
 
       {/* Run header */}

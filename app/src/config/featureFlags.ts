@@ -4,7 +4,7 @@
  *  nav (Layout.tsx), overview tool cards (ProjectOverview.tsx), and
  *  dashboard widgets (Dashboard.tsx, AdminDashboardSection.tsx). */
 export const FEATURES = {
-  autoReview:  false,
+  autoReview:  true,
   bidLeveling: false,
   ownerManual: false,
   operations:  false, // schedule & milestones, purchasing, inventory

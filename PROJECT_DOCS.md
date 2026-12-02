@@ -892,6 +892,15 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 - **Area** — what changed and why.
 -->
 
+### 2026-12-02 — Auto-Review turned on; D-Tools CSV upload removed
+
+- **Feature flag** — `FEATURES.autoReview` is now `true`. That shows the Auto-Review page, its sidebar link, its project overview card, the dashboard "Auto-Review items" tile and the admin Needs Review card.
+- **Auto-Review page** — the admin "Upload D-Tools Export" CSV drop zone has been removed, because the D-Tools Catalog Check replaces it.
+  - Projects with no review runs show only the catalog check.
+  - Projects with earlier runs still show those runs, their flags and the review history, read-only.
+  - The project BoM is still built when a project is linked to D-Tools (`dtools-project-lookup`).
+  - `createReviewRunFromCsv` stays in the store but is no longer called.
+
 ### 2026-12-02 — Catalog Check: live progress, pricing walkthrough, branded PDF export
 - **Progress:** "Run check" streams real stages from `dtools-review-notes` (`stream: true` → NDJSON: pull from D-Tools → match to catalog → check each line) with counts and seconds per stage. Every run response now carries `timings` (ms per stage) and `meta` (project number/name, D-Tools project name, run time, run by). The plain JSON response is unchanged. Function **v5** deployed.
 - **Walkthrough:** after a clicked check, admins get a modal that steps through each line the catalog can't price (not priced, no confirm request): **Save & next** (price + source + date; source carries over to the next item), **Ask the IC to confirm instead**, **Skip** (next item), **Finish later** (close). The check re-runs once when it closes. Also opened from "Price N items one at a time" in the stats bar. `CatalogCheckWalkthrough.tsx`.
