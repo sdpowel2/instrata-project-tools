@@ -20,7 +20,38 @@ export type ReviewNoteRule =
   | 'UNLISTED_VENDOR'
   | 'MISSING_PRICED_FROM'
   | 'COST_VS_CATALOG'
-  | 'NOT_IN_CATALOG';
+  | 'NOT_IN_CATALOG'
+  | 'REVIEWED_PRICE'
+  | 'CONFIRM_PRICE';
+
+/** Reviewer input for one D-Tools line (dtools_review_line_inputs). */
+export interface ReviewLineInput {
+  si_item_id: string;
+  reviewed_cost: number | string | null;
+  reviewed_source: string | null;
+  reviewed_on: string | null;          // YYYY-MM-DD
+  confirm_requested: boolean;
+  confirm_reason: string | null;
+  reviewer_name: string | null;
+}
+
+/** Every product line on the project, as the function checked it. */
+export interface ReviewLine {
+  siItemId: string;
+  model: string;
+  manufacturer: string;
+  location: string;
+  description: string;
+  quantity: number | null;
+  unitCost: number | null;
+  pricedFrom: string;
+  inCatalog: boolean;
+  cheapest: { vendor: string; cost: number; promo: boolean } | null;
+  rule: ReviewNoteRule | null;
+  note: string | null;                 // what will be written to SI (null = no note)
+  skipped: string | null;              // why the line wasn't checked
+  input: ReviewLineInput | null;
+}
 
 export interface ReviewNoteLine {
   siItemId: string;
@@ -62,6 +93,7 @@ export interface ReviewNotesResult {
   summary: ReviewNotesSummary;
   notes: ReviewNoteLine[];
   conflicts?: string[];
+  lines?: ReviewLine[];
   messageId?: string;
   push?: ReviewNotePush;
 }
@@ -85,3 +117,33 @@ export const sendReviewNotes = (projectId: string) =>
 
 export const reviewNotesStatus = (projectId: string) =>
   invoke<{ push: ReviewNotePush | null }>({ projectId, action: 'status' });
+
+// ── Reviewer inputs (admin-only writes; RLS enforces it) ────────────────────
+
+export interface ReviewLineInputPatch {
+  manufacturer?: string;
+  model?: string;
+  reviewed_cost?: number | null;
+  reviewed_source?: string | null;
+  reviewed_on?: string | null;
+  confirm_requested?: boolean;
+  confirm_reason?: string | null;
+}
+
+/** Create or update the reviewer input for one line. Reviewer name is stamped server-side. */
+export async function saveReviewLineInput(projectId: string, siItemId: string, patch: ReviewLineInputPatch): Promise<void> {
+  const { error } = await supabase
+    .from('dtools_review_line_inputs')
+    .upsert({ project_id: projectId, si_item_id: siItemId, ...patch }, { onConflict: 'project_id,si_item_id' });
+  if (error) throw new Error(error.message);
+}
+
+/** Remove the reviewer input for one line entirely. */
+export async function deleteReviewLineInput(projectId: string, siItemId: string): Promise<void> {
+  const { error } = await supabase
+    .from('dtools_review_line_inputs')
+    .delete()
+    .eq('project_id', projectId)
+    .eq('si_item_id', siItemId);
+  if (error) throw new Error(error.message);
+}

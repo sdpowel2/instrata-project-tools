@@ -20,6 +20,11 @@
 //   COST_VS_CATALOG     Item has no vendor pricing rows; cost differs from the
 //                       catalog's own cost.
 //   NOT_IN_CATALOG      Model isn't in the Project Tools catalog.
+//
+// Reviewer inputs (applyReviewerInputs, from dtools_review_line_inputs):
+//   REVIEWED_PRICE      Reviewer priced the line by hand; replaces the catalog note.
+//   CONFIRM_PRICE       Reviewer asked the IC to confirm the price; goes in front
+//                       of any other note on the line.
 
 // ── Types ───────────────────────────────────────────────────────────────────
 
@@ -98,7 +103,9 @@ export type RuleId =
   | 'UNLISTED_VENDOR'
   | 'MISSING_PRICED_FROM'
   | 'COST_VS_CATALOG'
-  | 'NOT_IN_CATALOG';
+  | 'NOT_IN_CATALOG'
+  | 'REVIEWED_PRICE'     // reviewer entered a price + source (item not in catalog)
+  | 'CONFIRM_PRICE';     // reviewer asked the IC to confirm the price
 
 export interface LineResult {
   siItemId: string;
@@ -311,9 +318,14 @@ export function runCatalogCheck(
       const cheaper = worthIt(unitCost, cheapest.cost);
       if (!cfg.noteMissingPricedFrom && !cheaper) { results.push(base); continue; }
       let text = 'Priced From is blank.';
-      if (matchesSome) text += ` Cost ${money(unitCost)} matches ${matchesSome.v.vendor}.`;
-      else text += ` Cost ${money(unitCost)}.`;
-      if (cheaper) text += ` Cheapest: ${cheapestLabel} (${savings(unitCost)}).`;
+      if (matchesSome) {
+        text += ` Cost ${money(unitCost)} matches ${matchesSome.v.vendor}.`;
+        if (cheaper) text += ` Cheapest: ${cheapestLabel} (${savings(unitCost)}).`;
+      } else {
+        // Matches no vendor: always show the catalog price, whether the line is above or below it.
+        const d = unitCost - cheapest.cost;
+        text += ` Cost ${money(unitCost)} vs catalog ${cheapestLabel} (${signedMoney(d)} / ${signedPct((d / cheapest.cost) * 100)}).`;
+      }
       results.push({
         ...base,
         matchedVendor: matchesSome?.v.vendor ?? null,
@@ -380,4 +392,72 @@ export function notePrefixFor(date: Date): string {
 /** True when a custom-field value was written by Auto-Review (safe to overwrite or clear). */
 export function isAutoReviewNote(value: unknown): boolean {
   return typeof value === 'string' && /^\[AR\b/.test(value.trim());
+}
+
+// ── Reviewer inputs ─────────────────────────────────────────────────────────
+
+export interface ReviewerInput {
+  si_item_id: string;
+  reviewed_cost: number | string | null;
+  reviewed_source: string | null;
+  reviewed_on: string | null;            // YYYY-MM-DD
+  confirm_requested: boolean | null;
+  confirm_reason: string | null;
+  reviewer_name: string | null;
+}
+
+/** "2026-12-02" → "12/02/26" (string math, no timezone shifts). */
+function shortDate(iso: string | null): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso ?? ''));
+  return m ? `${m[2]}/${m[3]}/${m[1].slice(2)}` : null;
+}
+
+/**
+ * Merge reviewer inputs into check results. A reviewed price replaces the
+ * catalog note; a confirm request goes in front of whatever note the line has.
+ * Applies to skipped lines too (e.g. a custom item with no cost), which then
+ * count as checked.
+ */
+export function applyReviewerInputs(
+  results: LineResult[],
+  inputs: ReviewerInput[],
+  cfg: CheckConfig = DEFAULT_CHECK_CONFIG,
+): LineResult[] {
+  const byId = new Map(inputs.map((i) => [String(i.si_item_id), i]));
+  const within = (a: number, b: number) =>
+    Math.abs(a - b) <= Math.max(cfg.matchToleranceDollars, Math.abs(b) * (cfg.matchTolerancePct / 100));
+  const strip = (n: string | null) => (n ?? '').replace(/^\[AR[^\]]*\]\s*/, '').trim();
+
+  return results.map((r) => {
+    const input = byId.get(r.siItemId);
+    if (!input) return r;
+    const name = (input.reviewer_name ?? '').trim() || 'Reviewer';
+    const reviewed = toNum(input.reviewed_cost);
+    let body = strip(r.note);
+    let rule = r.rule;
+
+    if (reviewed !== null) {
+      const source = (input.reviewed_source ?? '').trim();
+      const date = shortDate(input.reviewed_on);
+      body = `${r.catalogProductId ? 'Reviewed price:' : 'Catalog price not found.'} ${name} priced at ${money(reviewed)}` +
+        `${source ? ` from ${source}` : ''}${date ? ` on ${date}` : ''}.`;
+      if (r.unitCost !== null && r.unitCost > 0 && !within(r.unitCost, reviewed)) {
+        const d = r.unitCost - reviewed;
+        body += ` Line cost ${money(r.unitCost)} (${signedMoney(d)}` +
+          `${reviewed > 0 ? ` / ${signedPct((d / reviewed) * 100)}` : ''}).`;
+      }
+      rule = 'REVIEWED_PRICE';
+    }
+
+    if (input.confirm_requested) {
+      const reason = (input.confirm_reason ?? '').trim().replace(/[.\s]+$/, '');
+      const end = /[?!]$/.test(reason) ? '' : '.';     // "registered?" stays a question
+      const ask = `Please confirm price${reason ? `: ${reason}` : ''}${end} Send the quote or vendor registration to ${name}.`;
+      body = body ? `${ask} ${body}` : ask;
+      rule = 'CONFIRM_PRICE';
+    }
+
+    if (rule === r.rule && body === strip(r.note)) return r;
+    return { ...r, skipped: undefined, rule, note: `${cfg.notePrefix} ${body}`.trim() };
+  });
 }

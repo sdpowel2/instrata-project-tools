@@ -6,8 +6,8 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import {
-  runCatalogCheck, vendorFromPricedFrom, vendorMatches, isAutoReviewNote,
-  DEFAULT_CHECK_CONFIG, type CatalogProduct, type VendorPrice, type DtoolsItem, type CheckConfig,
+  runCatalogCheck, applyReviewerInputs, vendorFromPricedFrom, vendorMatches, isAutoReviewNote,
+  DEFAULT_CHECK_CONFIG, type CatalogProduct, type VendorPrice, type DtoolsItem, type CheckConfig, type ReviewerInput,
 } from '../supabase/functions/dtools-review-notes/catalogCheck.ts';
 import { parseCsv } from '../app/src/utils/reviewEngine.ts';
 
@@ -62,6 +62,8 @@ const cases: { name: string; it: DtoolsItem; rule: string | null; contains?: str
   { name: 'bought from ADI, catalog cheaper → UNLISTED_VENDOR', it: item({ SIItemId: 'e', UnitCost: 750, CustomField1: 'ADI 2-12-26' }), rule: 'UNLISTED_VENDOR', contains: ['Priced from ADI at $750.00', 'Synnex $681.50'] },
   { name: 'bought from ADI at catalog best → no note', it: item({ SIItemId: 'f', UnitCost: 681.5, CustomField1: 'ADI 2-12-26' }), rule: null },
   { name: 'blank Priced From → MISSING_PRICED_FROM', it: item({ SIItemId: 'g', UnitCost: 703, CustomField1: '' }), rule: 'MISSING_PRICED_FROM', contains: ['Priced From is blank', 'matches Almo', 'Cheapest: Synnex'] },
+  { name: 'blank Priced From, cost below catalog → shows catalog price', it: item({ SIItemId: 'g2', UnitCost: 650, CustomField1: '' }), rule: 'MISSING_PRICED_FROM', contains: ['Cost $650.00 vs catalog Synnex $681.50', '-$31.50 / -4.6%'] },
+  { name: 'blank Priced From, cost above all vendors → shows catalog price', it: item({ SIItemId: 'g3', UnitCost: 720, CustomField1: '' }), rule: 'MISSING_PRICED_FROM', contains: ['Cost $720.00 vs catalog Synnex $681.50', '+$38.50 / +5.6%'] },
   { name: 'cheaper by < $1 → no note', it: item({ SIItemId: 'h', Manufacturer: 'Yealink', Model: 'A25-031', UnitCost: 1810, CustomField1: 'Almo 2-12-26' }), rule: null },
   { name: 'promo is cheapest → labelled (promo)', it: item({ SIItemId: 'i', Manufacturer: 'Shure', Model: 'MXA920', UnitCost: 3900, CustomField1: 'Shure 3/11/26' }), rule: 'CHEAPER_SOURCE', contains: ['Almo $3,700.00 (promo)'] },
   { name: 'cost matches own promo price → correct (when promo is cheapest)', it: item({ SIItemId: 'j', Manufacturer: 'Shure', Model: 'MXA920', UnitCost: 3700, CustomField1: 'Almo' }), rule: null },
@@ -85,6 +87,47 @@ check('labor / calculated rows ignored', runCatalogCheck([{ TypeId: 2, SIItemId:
 
 console.log('\nExample notes');
 for (const r of results) if (r.note) console.log(`  ${r.note}`);
+
+// ── 2b. Reviewer inputs (reviewed price / please confirm) ───────────────────
+console.log('\nReviewer inputs');
+const inp = (o: Partial<ReviewerInput>): ReviewerInput => ({
+  si_item_id: '', reviewed_cost: null, reviewed_source: null, reviewed_on: null,
+  confirm_requested: false, confirm_reason: null, reviewer_name: 'Seth Powell', ...o,
+});
+const rvItems = [
+  item({ SIItemId: 'r1', Manufacturer: 'Absen', Model: 'DVLED-CUSTOM', UnitCost: 48000 }),   // not in catalog, cost matches review
+  item({ SIItemId: 'r2', Manufacturer: 'Absen', Model: 'DVLED-OTHER', UnitCost: 52000 }),    // not in catalog, cost differs
+  item({ SIItemId: 'r3', UnitCost: 703, CustomField1: 'Almo 11/30/26' }),                    // CHEAPER_SOURCE + confirm
+  item({ SIItemId: 'r4', Manufacturer: 'Absen', Model: 'DVLED-X', UnitCost: 30000 }),        // not in catalog + confirm only
+  item({ SIItemId: 'r5', Manufacturer: 'Absen', Model: 'DVLED-Y', UnitCost: 1000 }),         // not in catalog, no input → untouched
+  item({ SIItemId: 'r6', Manufacturer: 'Absen', Model: 'DVLED-Z', UnitCost: 0 }),            // skipped (no cost) + confirm
+];
+const rv = applyReviewerInputs(runCatalogCheck(rvItems, catalog, vendors, { ...cfg, noteNotInCatalog: false }), [
+  inp({ si_item_id: 'r1', reviewed_cost: 48000, reviewed_source: 'Absen quote Q-1182', reviewed_on: '2026-12-02' }),
+  inp({ si_item_id: 'r2', reviewed_cost: '50000', reviewed_source: 'ADI', reviewed_on: '2026-11-15' }),
+  inp({ si_item_id: 'r3', confirm_requested: true, confirm_reason: 'Almo pricing looks registered.' }),
+  inp({ si_item_id: 'r4', confirm_requested: true }),
+  inp({ si_item_id: 'r6', confirm_requested: true, confirm_reason: 'Custom wall, no cost entered' }),
+], cfg);
+const rvBy = (id: string) => rv.find((r) => r.siItemId === id);
+check('reviewed price on a non-catalog line → REVIEWED_PRICE note',
+  rvBy('r1')?.rule === 'REVIEWED_PRICE' && rvBy('r1')?.note === '[AR 12/01] Catalog price not found. Seth Powell priced at $48,000.00 from Absen quote Q-1182 on 12/02/26.',
+  JSON.stringify(rvBy('r1')?.note));
+check('reviewed price ≠ line cost → shows the difference',
+  !!rvBy('r2')?.note?.includes('priced at $50,000.00 from ADI on 11/15/26. Line cost $52,000.00 (+$2,000.00 / +4.0%).'),
+  JSON.stringify(rvBy('r2')?.note));
+check('confirm request goes in front of the catalog note',
+  rvBy('r3')?.rule === 'CONFIRM_PRICE' && !!rvBy('r3')?.note?.startsWith('[AR 12/01] Please confirm price: Almo pricing looks registered. Send the quote or vendor registration to Seth Powell. Almo $703.00 matches catalog.'),
+  JSON.stringify(rvBy('r3')?.note));
+check('confirm request alone on a non-catalog line',
+  rvBy('r4')?.note === '[AR 12/01] Please confirm price. Send the quote or vendor registration to Seth Powell.', JSON.stringify(rvBy('r4')?.note));
+check('reason ending in "?" keeps its question mark',
+  applyReviewerInputs(runCatalogCheck([item({ SIItemId: 'r7', Manufacturer: 'Absen', Model: 'DVLED-Q', UnitCost: 10 })], catalog, vendors, cfg),
+    [inp({ si_item_id: 'r7', confirm_requested: true, confirm_reason: 'Registered price?' })], cfg)[0]?.note
+    === '[AR 12/01] Please confirm price: Registered price? Send the quote or vendor registration to Seth Powell. Not in the Project Tools catalog. Cost not verified.');
+check('line with no input is untouched', rvBy('r5')?.note === null && rvBy('r5')?.rule === null);
+check('confirm on a skipped line un-skips it', rvBy('r6')?.rule === 'CONFIRM_PRICE' && rvBy('r6')?.skipped === undefined, JSON.stringify(rvBy('r6')));
+for (const r of rv) if (r.note) console.log(`    ${r.note}`);
 
 // ── 3. Real-data smoke: /Pricing catalog export × saved D-Tools payloads ─────
 const CAT = 'Pricing/DTools-Catalog-Update_Catalog_v1.csv';

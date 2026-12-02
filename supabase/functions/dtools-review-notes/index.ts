@@ -20,8 +20,8 @@
 import { serve } from 'https://deno.land/std@0.177.0/http/server.ts';
 import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import {
-  runCatalogCheck, notePrefixFor, isAutoReviewNote, DEFAULT_CHECK_CONFIG,
-  type CatalogProduct, type CheckConfig, type DtoolsItem, type VendorPrice,
+  runCatalogCheck, applyReviewerInputs, notePrefixFor, isAutoReviewNote, DEFAULT_CHECK_CONFIG,
+  type CatalogProduct, type CheckConfig, type DtoolsItem, type ReviewerInput, type VendorPrice,
 } from './catalogCheck.ts';
 
 const DTOOLS_BASE = 'https://api.d-tools.com/SI';
@@ -205,7 +205,14 @@ serve(async (req) => {
     for (const l of dtProject?.Locations ?? []) locations.set(l.Id, l.FullName || l.Name);
 
     const { catalog, vendorPricing } = await loadCatalog(supabase, items);
-    const results = runCatalogCheck(items, catalog, vendorPricing, cfg);
+    // Reviewer inputs from the Auto-Review page (reviewed prices, confirm requests).
+    const { data: inputRows, error: inputErr } = await supabase
+      .from('dtools_review_line_inputs')
+      .select('si_item_id, reviewed_cost, reviewed_source, reviewed_on, confirm_requested, confirm_reason, reviewer_name')
+      .eq('project_id', projectId);
+    if (inputErr) throw new Error(`Reviewer inputs: ${inputErr.message}`);
+    const inputs = (inputRows ?? []) as ReviewerInput[];
+    const results = applyReviewerInputs(runCatalogCheck(items, catalog, vendorPricing, cfg), inputs, cfg);
 
     // ── Writes: diff against what's in the field now ──
     const key = field !== null ? `CustomField${field}` : null;
@@ -248,8 +255,24 @@ serve(async (req) => {
         location: locations.get(String(itemById.get(r.siItemId)?.LocationId ?? '')) ?? '',
       }));
 
-    if (!send) return json({ dryRun: true, field, summary, notes, conflicts });
-    if (writes.length === 0) return json({ dryRun: false, sent: false, field, summary, notes, reason: 'Nothing to change' });
+    // Every product line, for the Auto-Review page (it offers inputs on lines with no note).
+    const inputById = new Map(inputs.map((i) => [String(i.si_item_id), i]));
+    const lines = results.map((r) => {
+      const it = itemById.get(r.siItemId);
+      return {
+        siItemId: r.siItemId, model: r.model, manufacturer: r.manufacturer,
+        location: locations.get(String(it?.LocationId ?? '')) ?? '',
+        description: String(it?.Description ?? ''),
+        quantity: Number(it?.Quantity ?? 0) || null,
+        unitCost: r.unitCost, pricedFrom: r.pricedFromRaw,
+        inCatalog: !!r.catalogProductId, cheapest: r.cheapest,
+        rule: r.rule, note: r.note, skipped: r.skipped ?? null,
+        input: inputById.get(r.siItemId) ?? null,
+      };
+    });
+
+    if (!send) return json({ dryRun: true, field, summary, notes, conflicts, lines });
+    if (writes.length === 0) return json({ dryRun: false, sent: false, field, summary, notes, lines, reason: 'Nothing to change' });
 
     const payload = {
       ProjectId: project.dtools_project_id,
@@ -274,7 +297,7 @@ serve(async (req) => {
       created_by: user.id,
     }).select().single();
 
-    return json({ dryRun: false, sent: true, messageId, push, field, summary, notes });
+    return json({ dryRun: false, sent: true, messageId, push, field, summary, notes, lines });
   } catch (err) {
     console.error('[dtools-review-notes]', err);
     return json({ error: err instanceof Error ? err.message : String(err) }, 500);

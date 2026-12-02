@@ -16,6 +16,7 @@ import { parseCsv, mapRow } from '../utils/reviewEngine';
 import type { CsvRow } from '../utils/reviewEngine';
 import { supabase } from '../lib/supabase';
 import { generateReviewSummaryPdf } from '../utils/reviewReport';
+import { DtoolsReviewNotesPanel } from '../components/DtoolsReviewNotesPanel';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -419,6 +420,9 @@ export function AutoReviewPage() {
   if (!latestRun) {
     return (
       <div className="p-6 max-w-6xl">
+        {projectId && (
+          <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} />
+        )}
         {/* Still show upload section even when no runs exist yet */}
         {isAdmin && (
           <div className="mb-5">
@@ -464,6 +468,10 @@ export function AutoReviewPage() {
       <div className="mt-5">
         <PhaseRibbon phase="Pre-Sales" toolLabel="Auto-Review" toolIcon={ScanLine} />
       </div>
+
+      {projectId && (
+        <DtoolsReviewNotesPanel projectId={projectId} linked={!!project?.dtoolsProjectId} isAdmin={isAdmin} />
+      )}
 
       {/* ── CSV Upload (admin only) ───────────────────────────────────────── */}
       {isAdmin && (
