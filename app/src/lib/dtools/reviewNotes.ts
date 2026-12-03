@@ -62,6 +62,37 @@ export interface ReviewLine {
   previousNote?: string | null;        // what was in the field before
   newerThanCatalog?: boolean;          // Priced From is the compared vendor, dated after the catalog price
   approvalStale?: boolean;             // approved earlier, but the cost has changed since
+  target?: PriceTarget | null;         // what a price push would set
+  pushable?: boolean;                  // the target changes cost or Priced From, and nothing is pending
+  pendingPush?: PendingPush | null;    // a price push (or undo) waiting for SI to apply it
+}
+
+/** What a price push would set on a line. */
+export interface PriceTarget {
+  cost: number;
+  pricedFrom: string | null;           // null = leave Priced From as it is
+  reason: string;
+}
+
+export interface PendingPush {
+  cost: number;
+  pricedFrom: string;
+  at: string;                          // ISO, when it was pushed
+  kind: 'prices' | 'undo';
+}
+
+/** One line of a price push, as logged (history + undo). */
+export interface PriceChange {
+  siItemId: string;
+  manufacturer: string;
+  model: string;
+  location: string;
+  quantity: number | null;
+  beforeCost: number | null;
+  afterCost: number;
+  beforePricedFrom: string;
+  afterPricedFrom: string;
+  reason: string;
 }
 
 /** What a send does to a line's Review Notes field. */
@@ -104,6 +135,9 @@ export interface ReviewNotePush {
   error_message: string | null;
   imported_on: string | null;
   created_at: string;
+  kind?: 'notes' | 'prices' | 'undo';
+  undo_of?: string | null;
+  undone_at?: string | null;
 }
 
 /** Who/what/when for a run (used by the page header and the PDF export). */
@@ -128,6 +162,10 @@ export interface ReviewNotesResult {
   timings?: Record<string, number>;   // ms per stage + total
   messageId?: string;
   push?: ReviewNotePush;
+  canPushPrices?: boolean;            // the signed-in user is on the price push allow-list
+  pricePush?: boolean;                // this response is a price push
+  priceChanges?: PriceChange[];
+  logError?: string | null;           // the push went to D-Tools but its log row failed
 }
 
 /** Progress events from a streamed run. */
@@ -211,6 +249,17 @@ export const sendReviewNotes = (projectId: string) =>
 export const reviewNotesStatus = (projectId: string) =>
   invoke<{ push: ReviewNotePush | null }>({ projectId, action: 'status' });
 
+/**
+ * Push the check's target cost + Priced From into D-Tools for these lines
+ * (allow-listed admins only; the function recomputes every target itself).
+ */
+export const pushPrices = (projectId: string, siItemIds: string[]) =>
+  invoke<ReviewNotesResult>({ projectId, action: 'push_prices', siItemIds });
+
+/** Send a price push's "before" cost and Priced From back to D-Tools. */
+export const undoPricePush = (projectId: string, pushId: string) =>
+  invoke<{ undone: number; messageId: string; push: ReviewNotePush | null }>({ projectId, action: 'undo_price_push', pushId });
+
 // ── Review history (one entry per send; read straight from the push log) ────
 
 export interface ReviewHistoryEntry {
@@ -226,6 +275,11 @@ export interface ReviewHistoryEntry {
   changes: Record<ReviewLineChange, number> | null;   // null for sends before the history existed
   ranBy: string;
   hasSnapshot: boolean;
+  kind: 'notes' | 'prices' | 'undo';
+  undoOf: string | null;              // undo: the price push it reversed
+  undoneAt: string | null;            // price push: when it was undone
+  pricesPushed: number | null;        // price push / undo: lines changed
+  costDelta: number | null;           // price push / undo: total cost change (unit change x qty)
 }
 
 export interface ReviewSnapshot {
@@ -233,20 +287,23 @@ export interface ReviewSnapshot {
   field: number | null;
   summary: ReviewNotesSummary;
   lines: ReviewLine[];
+  priceChanges?: PriceChange[] | null; // price push / undo rows
 }
 
 /** Every send on the project, newest first, without the (large) snapshots. */
 export async function fetchReviewHistory(projectId: string): Promise<ReviewHistoryEntry[]> {
   const { data, error } = await supabase
     .from('dtools_review_note_pushes')
-    .select('id, created_at, status, error_message, imported_on, notes_set, notes_cleared, lines_checked, summary, ran_by:snapshot->meta->>ranBy, ran_at:snapshot->meta->>ranAt, profiles(full_name, email)')
+    .select('id, created_at, status, error_message, imported_on, notes_set, notes_cleared, lines_checked, summary, kind, undo_of, undone_at, ran_by:snapshot->meta->>ranBy, ran_at:snapshot->meta->>ranAt, profiles!dtools_review_note_pushes_created_by_fkey(full_name, email)')
     .eq('project_id', projectId)
     .order('created_at', { ascending: true });
   if (error) throw new Error(error.message);
   type Row = {
     id: string; created_at: string; status: ReviewNotePush['status']; error_message: string | null;
     imported_on: string | null; notes_set: number; notes_cleared: number; lines_checked: number;
-    summary: Partial<ReviewNotesSummary> | null; ran_by: string | null; ran_at: string | null;
+    summary: (Partial<ReviewNotesSummary> & { pricesPushed?: number; pricesUndone?: number; costDelta?: number }) | null;
+    ran_by: string | null; ran_at: string | null;
+    kind: 'notes' | 'prices' | 'undo' | null; undo_of: string | null; undone_at: string | null;
     profiles: { full_name: string | null; email: string | null } | null;
   };
   return ((data ?? []) as unknown as Row[]).map((r, i) => ({
@@ -262,6 +319,11 @@ export async function fetchReviewHistory(projectId: string): Promise<ReviewHisto
     changes: r.summary?.changes ?? null,
     ranBy: r.ran_by || r.profiles?.full_name || r.profiles?.email || '',
     hasSnapshot: !!r.ran_at,
+    kind: r.kind ?? 'notes',
+    undoOf: r.undo_of,
+    undoneAt: r.undone_at,
+    pricesPushed: r.summary?.pricesPushed ?? r.summary?.pricesUndone ?? null,
+    costDelta: r.summary?.costDelta ?? null,
   })).reverse();
 }
 
@@ -269,10 +331,15 @@ export async function fetchReviewHistory(projectId: string): Promise<ReviewHisto
 export async function fetchReviewSnapshot(pushId: string): Promise<ReviewSnapshot | null> {
   const { data, error } = await supabase
     .from('dtools_review_note_pushes')
-    .select('snapshot')
+    .select('snapshot, price_changes')
     .eq('id', pushId)
     .maybeSingle();
   if (error) throw new Error(error.message);
+  // An undo has price changes but no snapshot: hand back just its changes.
+  if (!data?.snapshot && data?.price_changes) {
+    return { meta: null as unknown as ReviewRunMeta, field: null, summary: null as unknown as ReviewNotesSummary, lines: [], priceChanges: data.price_changes as PriceChange[] };
+  }
+  if (data?.snapshot) return { ...(data.snapshot as ReviewSnapshot), priceChanges: (data.price_changes as PriceChange[] | null) ?? null };
   return (data?.snapshot as ReviewSnapshot | null) ?? null;
 }
 

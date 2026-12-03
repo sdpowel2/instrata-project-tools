@@ -129,9 +129,17 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // SIGNED_OUT is the only event that should clear user state. Token
     // refresh and other state changes preserve the existing profile so a
     // background re-fetch failure can't downgrade an admin's role.
+    //
+    // NEVER await a Supabase call inside this callback. supabase-js runs auth
+    // callbacks while holding its auth lock, and every query needs that lock to
+    // read the session, so awaiting one here deadlocks the client: every later
+    // request in the tab hangs until a reload. It fired whenever the tab
+    // regained focus (supabase-js re-checks the session and emits SIGNED_IN),
+    // e.g. the "Loading project data…" hangs and a stuck price push on
+    // 2026-12-02. The profile fetch is deferred to after the callback returns.
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (event, newSession) => {
+    } = supabase.auth.onAuthStateChange((event, newSession) => {
       if (!isMounted) return;
       setSession(newSession);
 
@@ -146,11 +154,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // role downgrades when the profile fetch raced with anything else.
       // The role rarely changes in-session; if it does, sign out and back in.
       if (event === 'SIGNED_IN' || event === 'INITIAL_SESSION') {
-        const profile = await fetchProfile(
-          newSession.user.id,
-          newSession.user.email ?? '',
-        );
-        if (isMounted && profile) setUser(profile);
+        const { id, email } = newSession.user;
+        setTimeout(() => {
+          void fetchProfile(id, email ?? '').then((profile) => {
+            if (!isMounted) return;
+            if (profile) setUser(profile);
+            setLoading(false);
+          });
+        }, 0);
+        return;
       }
 
       setLoading(false);

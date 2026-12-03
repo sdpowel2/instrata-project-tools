@@ -5,12 +5,14 @@
  * every line as it was checked, the note written, what the field held before,
  * and what the send did (New / Updated / Still open / Cleared). Pick a review
  * from the dropdown to see its notes by location, or export it as a PDF.
+ * Price pushes and their undos are entries too: they list each line's cost and
+ * Priced From before → after, and an allow-listed user can undo a push here.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Download, History, Loader2 } from 'lucide-react';
+import { AlertCircle, Download, History, Loader2, Undo2 } from 'lucide-react';
 import {
-  fetchReviewHistory, fetchReviewSnapshot,
-  type ReviewHistoryEntry, type ReviewLine, type ReviewLineChange, type ReviewSnapshot,
+  fetchReviewHistory, fetchReviewSnapshot, undoPricePush,
+  type PriceChange, type ReviewHistoryEntry, type ReviewLine, type ReviewLineChange, type ReviewNotePush, type ReviewSnapshot,
 } from '../lib/dtools/reviewNotes';
 import { exportCatalogCheckPDF } from '../utils/exportCatalogCheckPDF';
 
@@ -29,11 +31,19 @@ const STATUS_LABEL: Record<ReviewHistoryEntry['status'], { label: string; cls: s
   failed:   { label: 'D-Tools import failed',    cls: 'text-red-700' },
 };
 
+const money = (n: number | null | undefined) =>
+  typeof n === 'number' ? `$${n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '—';
+const signed = (n: number) => `${n < 0 ? '-' : '+'}${money(Math.abs(n))}`;
+
 const when = (iso: string) =>
   new Date(iso).toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
 
 /** One-line summary of what a review did, for the dropdown. */
 function changeSummary(e: ReviewHistoryEntry): string {
+  const n = e.pricesPushed ?? e.notesSet;
+  const delta = e.costDelta !== null ? ` (${signed(e.costDelta)})` : '';
+  if (e.kind === 'prices') return `Price push: ${n} cost${n === 1 ? '' : 's'}${delta}${e.undoneAt ? ', undone' : ''}`;
+  if (e.kind === 'undo') return `Undo of a price push: ${n} cost${n === 1 ? '' : 's'}${delta}`;
   if (!e.changes) return `${e.notesSet} set, ${e.notesCleared} cleared`;
   const parts = [
     e.changes.new && `${e.changes.new} new`,
@@ -45,18 +55,21 @@ function changeSummary(e: ReviewHistoryEntry): string {
 }
 
 export function CatalogCheckHistory({
-  projectId, refreshKey, projectNumber, projectName,
+  projectId, refreshKey, projectNumber, projectName, canPushPrices = false, onPushChanged,
 }: {
   projectId: string;
   refreshKey: string;          // changes after a send or a status refresh
   projectNumber?: string;
   projectName?: string;
+  canPushPrices?: boolean;     // allow-listed: may undo a price push
+  onPushChanged?: (push: ReviewNotePush | null) => void;
 }) {
   const [entries, setEntries] = useState<ReviewHistoryEntry[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<{ id: string; data: ReviewSnapshot | null } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [undoing, setUndoing] = useState(false);
   const newestId = useRef<string | null>(null);
 
   // List of reviews (newest first). A new send selects itself; otherwise the pick stays.
@@ -119,6 +132,27 @@ export function CatalogCheckHistory({
     }
   };
 
+  const undo = async () => {
+    if (!entry || entry.kind !== 'prices') return;
+    const n = entry.pricesPushed ?? entry.notesSet;
+    if (!window.confirm(
+      `Undo this price push?\n\nThe ${n} line${n === 1 ? '' : 's'} get their old cost and Priced From back, ` +
+      `with a note saying the push was undone. It applies the next time the project is checked out in SI.`,
+    )) return;
+    setUndoing(true);
+    setError(null);
+    try {
+      const r = await undoPricePush(projectId, entry.id);
+      onPushChanged?.(r.push);
+    } catch (e) {
+      setError(`Undo failed: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setUndoing(false);
+    }
+  };
+
+  const isPriceEntry = entry?.kind === 'prices' || entry?.kind === 'undo';
+
   return (
     <div className="border-t border-border p-5">
       <div className="flex items-center gap-3 flex-wrap">
@@ -138,9 +172,18 @@ export function CatalogCheckHistory({
                 </option>
               ))}
             </select>
+            {canPushPrices && entry?.kind === 'prices' && !entry.undoneAt && (
+              <button
+                onClick={undo}
+                disabled={undoing}
+                className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 border border-orange text-orange rounded-lg hover:bg-orange/5 disabled:opacity-50 transition-colors"
+              >
+                {undoing ? <Loader2 size={12} className="animate-spin" /> : <Undo2 size={12} />} Undo push
+              </button>
+            )}
             <button
               onClick={exportPdf}
-              disabled={!snap || exporting}
+              disabled={!snap || exporting || entry?.kind === 'undo'}
               title={snap === null ? 'This review was sent before history was kept' : 'Branded PDF of this review'}
               className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 border border-border rounded-lg hover:bg-surface disabled:opacity-50 transition-colors"
             >
@@ -168,13 +211,20 @@ export function CatalogCheckHistory({
         <div className="mt-3">
           {/* What this review did */}
           <div className="flex items-center gap-2 flex-wrap text-xs">
-            {entry.changes && CHANGE_ORDER.filter((c) => entry.changes![c]).map((c) => (
+            {!isPriceEntry && entry.changes && CHANGE_ORDER.filter((c) => entry.changes![c]).map((c) => (
               <span key={c} className={`px-2 py-0.5 rounded font-medium ${CHANGE_LABEL[c].cls}`}>
                 {entry.changes![c]} {CHANGE_LABEL[c].label.toLowerCase()}
               </span>
             ))}
+            {isPriceEntry && (
+              <span className="px-2 py-0.5 rounded font-medium bg-orange/15 text-orange">
+                {entry.kind === 'undo' ? 'Undo of a price push' : `Price push${entry.undoneAt ? ' (undone)' : ''}`}
+              </span>
+            )}
             <span className="text-text-secondary">
-              {entry.linesChecked} lines checked · sent {when(entry.createdAt)}
+              {isPriceEntry
+                ? (() => { const n = entry.pricesPushed ?? entry.notesSet; return `${n} cost${n === 1 ? '' : 's'}`; })()
+                : `${entry.linesChecked} lines checked`} · sent {when(entry.createdAt)}
               {entry.ranBy ? ` by ${entry.ranBy}` : ''} ·{' '}
               <span className={`font-medium ${STATUS_LABEL[entry.status].cls}`}>{STATUS_LABEL[entry.status].label}</span>
               {entry.errorMessage ? ` (${entry.errorMessage})` : ''}
@@ -185,6 +235,8 @@ export function CatalogCheckHistory({
             <div className="mt-3 text-xs text-text-secondary flex items-center gap-1.5">
               <Loader2 size={12} className="animate-spin" /> Loading review…
             </div>
+          ) : isPriceEntry && snap?.priceChanges ? (
+            <PriceChangesTable changes={snap.priceChanges} undo={entry.kind === 'undo'} />
           ) : snap === null ? (
             <p className="mt-3 text-xs text-text-secondary">
               This review was sent before history was kept, so only its counts were saved:
@@ -206,6 +258,56 @@ export function CatalogCheckHistory({
           )}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+/** A price push (or its undo): each line's cost and Priced From, before → after. */
+function PriceChangesTable({ changes, undo }: { changes: PriceChange[]; undo: boolean }) {
+  return (
+    <div className="mt-3 overflow-x-auto rounded-lg border border-border">
+      <table className="w-full text-xs">
+        <thead className="bg-surface text-text-secondary">
+          <tr>
+            <th className="text-left font-medium px-3 py-2">Item</th>
+            <th className="text-right font-medium px-3 py-2">Qty</th>
+            <th className="text-right font-medium px-3 py-2">Cost</th>
+            <th className="text-left font-medium px-3 py-2">Priced From</th>
+            <th className="text-left font-medium px-3 py-2">Why</th>
+          </tr>
+        </thead>
+        <tbody>
+          {changes.map((c) => {
+            // An undo sends the "before" values back, so show it the other way round.
+            const [fromCost, toCost] = undo ? [c.afterCost, c.beforeCost] : [c.beforeCost, c.afterCost];
+            const [fromPf, toPf] = undo ? [c.afterPricedFrom, c.beforePricedFrom] : [c.beforePricedFrom, c.afterPricedFrom];
+            return (
+              <tr key={c.siItemId} className="border-t border-border align-top">
+                <td className="px-3 py-2">
+                  <div className="font-medium text-text-primary">{c.manufacturer} {c.model}</div>
+                  <div className="text-text-secondary">{c.location}</div>
+                </td>
+                <td className="px-3 py-2 text-right">{c.quantity ?? '—'}</td>
+                <td className="px-3 py-2 text-right whitespace-nowrap">
+                  <span className="text-text-secondary line-through">{money(fromCost)}</span>{' '}
+                  <span className="font-medium text-text-primary">{money(toCost)}</span>
+                </td>
+                <td className="px-3 py-2">
+                  {fromPf !== toPf ? (
+                    <>
+                      <div className="text-text-secondary line-through">{fromPf || 'blank'}</div>
+                      <div className="text-text-primary">{toPf || 'blank'}</div>
+                    </>
+                  ) : (
+                    <span className="text-text-secondary">{toPf || 'blank'}</span>
+                  )}
+                </td>
+                <td className="px-3 py-2 text-text-secondary">{undo ? 'Undo' : c.reason}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
     </div>
   );
 }

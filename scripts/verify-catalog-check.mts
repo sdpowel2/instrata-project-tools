@@ -6,7 +6,7 @@
 
 import { existsSync, readFileSync } from 'node:fs';
 import {
-  runCatalogCheck, applyReviewerInputs, vendorFromPricedFrom, dateFromPricedFrom, vendorMatches, isAutoReviewNote,
+  runCatalogCheck, applyReviewerInputs, vendorFromPricedFrom, dateFromPricedFrom, vendorMatches, isAutoReviewNote, notePrefixFor,
   DEFAULT_CHECK_CONFIG, type CatalogProduct, type VendorPrice, type DtoolsItem, type CheckConfig, type ReviewerInput,
 } from '../supabase/functions/dtools-review-notes/catalogCheck.ts';
 import { parseCsv } from '../app/src/utils/reviewEngine.ts';
@@ -201,6 +201,29 @@ check('cost changed since approval → checked again, marked stale',
   apBy('a2')?.rule === 'COST_MISMATCH' && apBy('a2')?.approvalStale === true && !!apBy('a2')?.note, JSON.stringify(apBy('a2')));
 check('not-in-catalog line can be approved', apBy('a3')?.rule === 'APPROVED' && apBy('a3')?.note === null);
 check('approval wins over a confirm request', apBy('a4')?.rule === 'APPROVED' && apBy('a4')?.note === null);
+check('approved line has no push target', apBy('a1')?.target === undefined);
+
+console.log('\nNote prefix date (Eastern)');
+check('7:30 pm Eastern on 12/02 (00:30 UTC 12/03) → [AR 12/02]', notePrefixFor(new Date('2026-12-03T00:30:00Z')) === '[AR 12/02]', notePrefixFor(new Date('2026-12-03T00:30:00Z')));
+check('9 am Eastern on 12/03 → [AR 12/03]', notePrefixFor(new Date('2026-12-03T14:00:00Z')) === '[AR 12/03]');
+
+console.log('\nPrice push targets');
+const tBy = (id: string) => results.find((x) => x.siItemId === id);
+check('CHEAPER_SOURCE → cheapest vendor cost + Priced From',
+  tBy('b')?.target?.cost === 681.5 && tBy('b')?.target?.pricedFrom === 'Synnex', JSON.stringify(tBy('b')?.target));
+check('COST_MISMATCH → own vendor catalog cost', tBy('c')?.target?.cost === 703 && tBy('c')?.target?.pricedFrom === 'Almo', JSON.stringify(tBy('c')?.target));
+check('UNLISTED_VENDOR → cheapest vendor', tBy('e')?.target?.cost === 681.5, JSON.stringify(tBy('e')?.target));
+check('blank Priced From, cost matches Almo, Synnex cheaper → push Synnex',
+  tBy('g')?.target?.cost === 681.5 && tBy('g')?.target?.pricedFrom === 'Synnex', JSON.stringify(tBy('g')?.target));
+check('COST_VS_CATALOG → catalog cost', tBy('k')?.target?.cost === 295.83, JSON.stringify(tBy('k')?.target));
+check('correct line → no target', tBy('a')?.target === undefined);
+check('not in catalog → no target', tBy('l')?.target === undefined);
+check('priced after catalog → no target (line may be right)', mBy('m1')?.newerThanCatalog === true && mBy('m1')?.target === undefined);
+check('vendor-row source is used for Priced From',
+  mBy('m4')?.target?.pricedFrom === 'Synnex 11/30/2026' && mBy('m4')?.target?.cost === 1129, JSON.stringify(mBy('m4')?.target));
+check('reviewed price → target is the reviewed cost + source/date',
+  rvBy('r2')?.target?.cost === 50000 && rvBy('r2')?.target?.pricedFrom === 'ADI 11/15/26', JSON.stringify(rvBy('r2')?.target));
+check('confirm request → no target', rvBy('r3')?.target === undefined && rvBy('r4')?.target === undefined);
 
 // ── 3. Real-data smoke: /Pricing catalog export × saved D-Tools payloads ─────
 const CAT = 'Pricing/DTools-Catalog-Update_Catalog_v1.csv';

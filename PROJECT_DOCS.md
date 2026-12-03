@@ -892,6 +892,35 @@ Claude client ──(Streamable HTTP, Authorization: Bearer <access token>)─�
 - **Area** — what changed and why.
 -->
 
+### 2026-12-02 — Catalog Check: allow-listed price push into D-Tools
+
+For projects with no time to be repriced by hand, an allow-listed admin can push the check's target cost straight into the D-Tools project. Everyone else sees no change.
+
+- **Who** — admins listed in Settings → `dtools_price_push_users` (user ids or emails, comma-separated). The list starts empty, which means nobody. The function enforces it on every push and undo, and the page only shows the controls when the function says `canPushPrices`.
+- **What** — each flagged line gets a `target` from the check:
+  - **Cost mismatch:** the Priced From vendor's catalog price.
+  - **Cheaper source, or vendor not in catalog:** the cheapest catalog vendor.
+  - **Cost vs catalog:** the catalog cost.
+  - **Priced From blank:** the cheapest vendor, or only filling in the matching vendor.
+  - **Reviewed price:** the reviewed price and its source.
+  - **No target:** correct, approved, confirm-requested and not-in-catalog lines, and lines **priced after the catalog** (the line may be right and the catalog out of date).
+- **How it's sent** — one `Publish/Projects/Update` with `UnitCost` (field 13), Priced From (CF1, field 101) and a trace note in the notes field. Example: "Cost updated from $730.00 to $681.50 by Seth Powell (Synnex 11/30/2026). Priced From was: Almo 2/2026."
+  - **Sell price:** UnitPrice is never sent.
+  - **Recomputed server-side:** the function works out every target again from the live project, so the page only chooses lines.
+  - **CF1:** written only by this push, always together with the cost it describes. Note sends still never touch it.
+- **Page** — checkboxes on pushable lines, "Select all pushable", and **Push costs (N)**. A confirm dialog (`CatalogPricePushDialog.tsx`) shows each line's cost and Priced From before → after, the total cost change, and how SI applies it.
+- **While pending** — until SI applies the push (next check-out), those lines show "Cost push pending → $X". They're left out of note sends, so the trace note isn't overwritten, and out of new pushes.
+- **History and undo** — each push is a Review history entry with a before → after table. **Undo push** sends the "before" cost and Priced From back with a note, logged as its own entry.
+- **Migration** `add_dtools_price_push.sql`: the allow-list setting, plus `kind` / `price_changes` / `undo_of` / `undone_at` / `undone_by` on `dtools_review_note_pushes`.
+- **Live test (Test Review Flow, 12/02):**
+  - **Push:** QM55C $914.53 → $886.00 (Almo 11/30/2026) landed in SI at check-out, with the note.
+  - **Sell price:** SI keeps it unchanged ($1,306.47 = the old cost at 30%), so a pushed cost raises the margin (30.00% → 32.18%) and the customer price stays put.
+  - **Undo:** queued and logged as Review #2.
+- **Pending tags** — "Cost push pending" / "Undo pending" follow the D-Tools message status, not the line's cost. Subscribe data only updates when SI publishes the project (check-in), so an undo back to the cost Subscribe still shows looked "already applied".
+- **Note dates** — the `[AR mm/dd]` prefix uses the Eastern date. The server runs on UTC, so evening runs were dated the next day.
+- **Sign-in deadlock fix (`AuthContext.tsx`)** — the `onAuthStateChange` callback awaited the profile query. supabase-js runs that callback while holding its auth lock, which every query needs. Each time the tab regained focus, supabase-js emitted SIGNED_IN, and the client deadlocked: every later request hung until a reload ("Loading project data…" hangs, and a stuck price push). The profile fetch is now deferred with `setTimeout` until after the callback returns.
+- **Not yet known:** how approved or locked projects respond.
+
 ### 2026-12-02 — Catalog Check: better matching, Priced From wording, Approve as priced
 
 Found on the first real review (Falchi, 26-NE-1579).

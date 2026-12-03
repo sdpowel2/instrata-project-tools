@@ -141,6 +141,19 @@ export interface LineResult {
   skipped?: string;                      // why the line wasn't checked
   newerThanCatalog?: boolean;            // Priced From is the compared vendor, dated after its catalog price
   approvalStale?: boolean;               // approved earlier, but the cost has changed since
+  target?: PriceTarget;                  // what a price push would set (absent = not pushable)
+}
+
+/**
+ * What a price push would write for a flagged line: the catalog (or reviewed)
+ * cost it was compared with, and the Priced From that goes with it. Lines with
+ * no clear target get none: correct, approved, confirm-requested, not in the
+ * catalog, or priced after the catalog (the line may be right and the catalog old).
+ */
+export interface PriceTarget {
+  cost: number;
+  pricedFrom: string | null;             // null = leave Priced From as it is
+  reason: string;                        // shown in the confirm dialog
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -376,7 +389,10 @@ export function runCatalogCheck(
         let text = `Cost ${money(unitCost)} vs catalog ${money(catCost)} (${variance(unitCost, catCost)})` +
           `${src ? ` - Priced From: ${src}` : ''}.`;
         if (newer) text += newerText;
-        results.push({ ...base, rule: 'COST_VS_CATALOG', note: note(text), newerThanCatalog: newer || undefined });
+        results.push({
+          ...base, rule: 'COST_VS_CATALOG', note: note(text), newerThanCatalog: newer || undefined,
+          target: newer ? undefined : { cost: catCost, pricedFrom: src, reason: 'Catalog cost' },
+        });
       } else {
         results.push(base);
       }
@@ -414,11 +430,18 @@ export function runCatalogCheck(
         // Matches no vendor: always show the catalog price, whether the line is above or below it.
         text += ` Cost ${money(unitCost)} vs catalog ${cheapestLabel} (${variance(unitCost, cheapest.cost)})${bestSource}.`;
       }
+      // Push: the cheapest vendor when it's worth it, otherwise just fill in the matching vendor.
+      const pick = cheaper || !matchesSome ? best : matchesSome;
       results.push({
         ...base,
         matchedVendor: matchesSome?.v.vendor ?? null,
         rule: cfg.noteMissingPricedFrom ? 'MISSING_PRICED_FROM' : 'CHEAPER_SOURCE',
         note: note(text),
+        target: {
+          cost: pick === matchesSome ? unitCost : pick.cost,
+          pricedFrom: vendorSource(pick.v),
+          reason: pick === matchesSome ? `Fill in Priced From (${pick.v.vendor})` : `Cheapest catalog vendor (${pick.v.vendor})`,
+        },
       });
       continue;
     }
@@ -432,6 +455,7 @@ export function runCatalogCheck(
         results.push({
           ...base, rule: 'UNLISTED_VENDOR',
           note: note(`Priced from ${pricedFromVendor} at ${money(unitCost)}. Cheaper in catalog: ${cheapestLabel} (${savings(unitCost)})${bestSource}.`),
+          target: { cost: cheapest.cost, pricedFrom: vendorSource(best.v), reason: `Cheapest catalog vendor (${cheapest.vendor})` },
         });
       } else {
         results.push(base);
@@ -451,6 +475,7 @@ export function runCatalogCheck(
         results.push({
           ...base, rule: 'CHEAPER_SOURCE',
           note: note(`${own.v.vendor} ${money(unitCost)} matches catalog. Cheaper: ${cheapestLabel} (${savings(unitCost)})${bestSource}.`),
+          target: { cost: cheapest.cost, pricedFrom: vendorSource(best.v), reason: `Cheapest catalog vendor (${cheapest.vendor})` },
         });
       } else {
         results.push(base);                               // correct — no note
@@ -466,16 +491,22 @@ export function runCatalogCheck(
     if (cheapest.vendor !== own.v.vendor && worthIt(Math.min(unitCost, own.cost), cheapest.cost)) {
       text += ` Cheapest: ${cheapestLabel}${bestSource}.`;
     }
-    results.push({ ...base, rule: 'COST_MISMATCH', note: note(text), newerThanCatalog: newer || undefined });
+    results.push({
+      ...base, rule: 'COST_MISMATCH', note: note(text), newerThanCatalog: newer || undefined,
+      // Push the Priced From vendor's own catalog price (same vendor, corrected cost).
+      target: newer ? undefined : { cost: own.cost, pricedFrom: vendorSource(own.v), reason: `${own.v.vendor} catalog price` },
+    });
   }
 
   return results;
 }
 
 /** Note prefix for a review run on a given date, e.g. "[AR 12/01]". */
-export function notePrefixFor(date: Date): string {
-  const mm = String(date.getMonth() + 1).padStart(2, '0');
-  const dd = String(date.getDate()).padStart(2, '0');
+export function notePrefixFor(date: Date, timeZone = 'America/New_York'): string {
+  // Eastern date, not the server's (UTC): an evening run must not be dated tomorrow.
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone, month: '2-digit', day: '2-digit' }).formatToParts(date);
+  const mm = parts.find((p) => p.type === 'month')?.value ?? '';
+  const dd = parts.find((p) => p.type === 'day')?.value ?? '';
   return `[AR ${mm}/${dd}]`;
 }
 
@@ -531,7 +562,7 @@ export function applyReviewerInputs(
     if (input.approved) {
       const at = toNum(input.approved_cost);
       const sameCost = at === null ? r.unitCost === null : r.unitCost !== null && within(r.unitCost, at);
-      if (sameCost) return { ...r, skipped: undefined, rule: 'APPROVED', note: null };
+      if (sameCost) return { ...r, skipped: undefined, rule: 'APPROVED', note: null, target: undefined };
       approvalStale = true;                            // cost changed since approval: check it again
     }
 
@@ -539,6 +570,7 @@ export function applyReviewerInputs(
     const reviewed = toNum(input.reviewed_cost);
     let body = strip(r.note);
     let rule = r.rule;
+    let target = r.target;
 
     if (reviewed !== null) {
       const source = (input.reviewed_source ?? '').trim();
@@ -551,6 +583,11 @@ export function applyReviewerInputs(
           `${reviewed > 0 ? ` / ${signedPct((d / reviewed) * 100)}` : ''}).`;
       }
       rule = 'REVIEWED_PRICE';
+      target = {
+        cost: reviewed,
+        pricedFrom: [source, date].filter(Boolean).join(' ') || null,
+        reason: `Reviewed price (${name})`,
+      };
     }
 
     if (input.confirm_requested) {
@@ -559,9 +596,10 @@ export function applyReviewerInputs(
       const ask = `Please confirm price${reason ? `: ${reason}` : ''}${end} Send the quote or vendor registration to ${name}.`;
       body = body ? `${ask} ${body}` : ask;
       rule = 'CONFIRM_PRICE';
+      target = undefined;                              // waiting on the IC: nothing to push
     }
 
     if (rule === r.rule && body === strip(r.note)) return approvalStale ? { ...r, approvalStale } : r;
-    return { ...r, skipped: undefined, rule, note: `${cfg.notePrefix} ${body}`.trim(), approvalStale };
+    return { ...r, skipped: undefined, rule, note: `${cfg.notePrefix} ${body}`.trim(), approvalStale, target };
   });
 }

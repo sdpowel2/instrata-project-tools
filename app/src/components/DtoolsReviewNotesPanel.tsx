@@ -15,17 +15,22 @@
  * then opens a walkthrough of the lines the catalog can't price. "Export PDF"
  * saves a branded record of the run (utils/exportCatalogCheckPDF.ts). Each send
  * is kept as a review; "Review history" lists them (CatalogCheckHistory.tsx).
+ *
+ * Price push (allow-listed admins only; the function decides, `canPushPrices`):
+ * tick flagged lines and push their target cost + Priced From into D-Tools,
+ * after a confirm dialog (CatalogPricePushDialog). Undo lives in Review history.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle, CheckCircle2, Circle, Clock, Download, HelpCircle, ListChecks, Loader2, RefreshCw, Send, Tag, ThumbsUp, X,
+  AlertCircle, CheckCircle2, Circle, Clock, Download, HelpCircle, ListChecks, Loader2, RefreshCw, Send, Tag, ThumbsUp, Upload, X,
 } from 'lucide-react';
 import {
-  previewReviewNotesWithProgress, sendReviewNotes, reviewNotesStatus, saveReviewLineInput, deleteReviewLineInput,
+  previewReviewNotesWithProgress, sendReviewNotes, reviewNotesStatus, saveReviewLineInput, deleteReviewLineInput, pushPrices,
   isOutstanding, type ReviewLine, type ReviewNotePush, type ReviewNotesResult, type ReviewNoteRule, type ReviewStage, type ReviewStageEvent,
 } from '../lib/dtools/reviewNotes';
 import { CatalogCheckWalkthrough } from './CatalogCheckWalkthrough';
 import { CatalogCheckHistory } from './CatalogCheckHistory';
+import { CatalogPricePushDialog } from './CatalogPricePushDialog';
 import { exportCatalogCheckPDF } from '../utils/exportCatalogCheckPDF';
 
 const RULE_CHIP: Record<ReviewNoteRule, { label: string; cls: string }> = {
@@ -70,6 +75,10 @@ export function DtoolsReviewNotesPanel({
   const [progress, setProgress] = useState<Partial<Record<ReviewStage, ReviewStageEvent>>>({});
   const [walkItems, setWalkItems] = useState<ReviewLine[] | null>(null);
   const [exporting, setExporting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());   // price push picks
+  const [pushOpen, setPushOpen] = useState(false);
+  const [pushing, setPushing] = useState(false);
+  const [pushErr, setPushErr] = useState<string | null>(null);
   const runSeq = useRef(0);
 
   /** Dry run with live progress. `walkthrough` opens the pricing walkthrough after. */
@@ -131,6 +140,35 @@ export function DtoolsReviewNotesPanel({
   const unpricedCount = lines.filter((l) => !l.inCatalog && !l.skipped && !l.input?.reviewed_cost && l.rule !== 'APPROVED').length;
   const approvedCount = lines.filter((l) => l.rule === 'APPROVED').length;
   const outstanding = useMemo(() => lines.filter(isOutstanding), [lines]);
+  const canPush = !!result?.canPushPrices;
+  const pushableLines = useMemo(() => lines.filter((l) => l.pushable), [lines]);
+  const picked = useMemo(() => pushableLines.filter((l) => selected.has(l.siItemId)), [pushableLines, selected]);
+  const toggle = (id: string) => setSelected((cur) => {
+    const next = new Set(cur);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
+
+  const doPush = async () => {
+    setPushing(true);
+    setPushErr(null);
+    try {
+      const r = await pushPrices(projectId, picked.map((l) => l.siItemId));
+      const n = r.priceChanges?.length ?? 0;
+      setPush(r.push ?? null);
+      setSendMsg(
+        `Pushed ${n} cost${n === 1 ? '' : 's'} to D-Tools. They apply the next time the project is checked out in SI.` +
+        `${r.logError ? ` (The history record failed to save: ${r.logError})` : ''}`,
+      );
+      setPushOpen(false);
+      setSelected(new Set());
+      run();                                           // shows the lines as "push pending"
+    } catch (e) {
+      setPushErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPushing(false);
+    }
+  };
 
   const send = async () => {
     if (!s) return;
@@ -196,6 +234,16 @@ export function DtoolsReviewNotesPanel({
           >
             {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Export PDF
           </button>
+          {canPush && (
+            <button
+              onClick={() => { setPushErr(null); setPushOpen(true); }}
+              disabled={!result || running || pushing || picked.length === 0}
+              title={picked.length === 0 ? 'Tick the lines to reprice first' : 'Push the target costs of the ticked lines into D-Tools'}
+              className="flex items-center gap-1.5 text-sm px-3 py-2 border border-orange text-orange rounded-lg hover:bg-orange/5 disabled:opacity-50 transition-colors"
+            >
+              <Upload size={14} /> Push costs{picked.length ? ` (${picked.length})` : ''}
+            </button>
+          )}
           {isAdmin && (
             <button
               onClick={send}
@@ -266,6 +314,19 @@ export function DtoolsReviewNotesPanel({
               <FilterTab active={filter === 'all'} onClick={() => setFilter('all')}>
                 All lines ({lines.length})
               </FilterTab>
+              {canPush && pushableLines.length > 0 && (
+                <span className="ml-auto flex items-center gap-2 text-xs">
+                  <button
+                    onClick={() => setSelected(new Set(pushableLines.map((l) => l.siItemId)))}
+                    className="text-orange hover:underline"
+                  >
+                    Select all pushable ({pushableLines.length})
+                  </button>
+                  {selected.size > 0 && (
+                    <button onClick={() => setSelected(new Set())} className="text-text-secondary hover:underline">Clear</button>
+                  )}
+                </span>
+              )}
             </div>
             {shown.length === 0 ? (
               <div className="text-center py-8 text-sm text-text-secondary">
@@ -275,7 +336,10 @@ export function DtoolsReviewNotesPanel({
             ) : (
               <div className="space-y-2">
                 {shown.map((l) => (
-                  <LineCard key={l.siItemId} line={l} projectId={projectId} isAdmin={isAdmin} onChanged={() => run()} />
+                  <LineCard
+                    key={l.siItemId} line={l} projectId={projectId} isAdmin={isAdmin} onChanged={() => run()}
+                    canPush={canPush} picked={selected.has(l.siItemId)} onTogglePick={() => toggle(l.siItemId)}
+                  />
                 ))}
               </div>
             )}
@@ -289,6 +353,17 @@ export function DtoolsReviewNotesPanel({
         refreshKey={`${push?.id ?? ''}:${push?.status ?? ''}`}
         projectNumber={projectNumber}
         projectName={projectName}
+        canPushPrices={canPush}
+        onPushChanged={(p) => { setPush(p); run(); }}
+      />
+
+      <CatalogPricePushDialog
+        open={pushOpen}
+        lines={picked}
+        busy={pushing}
+        error={pushErr}
+        onClose={() => setPushOpen(false)}
+        onConfirm={doPush}
       />
 
       <CatalogCheckWalkthrough
@@ -372,12 +447,15 @@ function CheckProgress({
 // ─── One line ────────────────────────────────────────────────────────────────
 
 function LineCard({
-  line, projectId, isAdmin, onChanged,
+  line, projectId, isAdmin, onChanged, canPush = false, picked = false, onTogglePick,
 }: {
   line: ReviewLine;
   projectId: string;
   isAdmin: boolean;
   onChanged: () => Promise<void>;
+  canPush?: boolean;
+  picked?: boolean;
+  onTogglePick?: () => void;
 }) {
   const input = line.input;
   const [price, setPrice] = useState(input?.reviewed_cost != null ? String(input.reviewed_cost) : '');
@@ -471,9 +549,26 @@ function LineCard({
   return (
     <div className="rounded-lg border border-border p-3">
       <div className="flex items-start gap-3 flex-wrap">
+        {canPush && line.pushable && (
+          <input
+            type="checkbox"
+            checked={picked}
+            onChange={onTogglePick}
+            title="Include in the price push"
+            className="mt-1 h-4 w-4 accent-orange cursor-pointer"
+          />
+        )}
         <div className="flex-1 min-w-[220px]">
           <div className="flex items-center gap-2 flex-wrap">
             <span className="text-sm font-medium text-text-primary">{line.manufacturer} {line.model}</span>
+            {line.pendingPush && (
+              <span
+                className="text-[11px] px-1.5 py-0.5 rounded font-medium bg-orange/15 text-orange"
+                title="Waiting for SI: applies the next time the project is checked out"
+              >
+                {line.pendingPush.kind === 'undo' ? 'Undo pending' : 'Cost push pending'} → {money(line.pendingPush.cost)}
+              </span>
+            )}
             <span className={`text-[11px] px-1.5 py-0.5 rounded font-medium ${chip.cls}`}>{chip.label}</span>
             {line.newerThanCatalog && !approved && (
               <span
@@ -531,6 +626,15 @@ function LineCard({
         <div className="mt-2 text-xs text-amber-700">
           Approved earlier at {money(typeof input?.approved_cost === 'string' ? parseFloat(input.approved_cost) : input?.approved_cost ?? null)};
           the cost is now {money(line.unitCost)}, so it was checked again.
+        </div>
+      )}
+
+      {/* What a price push would set (allow-listed users) */}
+      {canPush && line.pushable && line.target && (
+        <div className="mt-1.5 text-xs text-orange">
+          Push: {money(line.unitCost)} → <span className="font-semibold">{money(line.target.cost)}</span>
+          {line.target.pricedFrom && line.target.pricedFrom !== line.pricedFrom ? ` · Priced From → ${line.target.pricedFrom}` : ''}
+          <span className="text-text-secondary"> ({line.target.reason})</span>
         </div>
       )}
 
