@@ -6,7 +6,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import {
-  describeSchedule, fetchConnections, saveConnectionSettings, FREQUENCY_LABELS, WEEKDAYS,
+  describeSchedule, fetchConnections, fetchPriceListUploaders, saveConnectionSettings, savePriceListUploaders,
+  FREQUENCY_LABELS, WEEKDAYS,
   type ConnectionSettings, type VendorConnection, type VendorFrequency,
 } from '../../lib/vendorConnections';
 
@@ -22,6 +23,7 @@ const pick = (c: VendorConnection): ConnectionSettings => ({
   enabled: c.enabled, environment: c.environment, frequency: c.frequency, run_time: c.run_time,
   run_weekday: c.run_weekday, run_monthday: c.run_monthday, apply_mode: c.apply_mode,
   change_threshold_pct: c.change_threshold_pct, capture_promo: c.capture_promo, recompute_sell_price: c.recompute_sell_price,
+  expected_every_days: c.expected_every_days,
 });
 
 export function VendorConnectionsSettings() {
@@ -46,13 +48,13 @@ export function VendorConnectionsSettings() {
 
   return (
     <div ref={ref} className="space-y-6">
-      {connections.map((c) => (
-        <ConnectionSettingsForm
-          key={c.id}
-          connection={c}
-          onSaved={(next) => setConnections((list) => list?.map((x) => (x.id === next.id ? next : x)) ?? null)}
-        />
-      ))}
+      {connections.map((c) => {
+        const onSaved = (next: VendorConnection) => setConnections((list) => list?.map((x) => (x.id === next.id ? next : x)) ?? null);
+        return c.kind === 'file'
+          ? <PriceListSettingsForm key={c.id} connection={c} onSaved={onSaved} />
+          : <ConnectionSettingsForm key={c.id} connection={c} onSaved={onSaved} />;
+      })}
+      {connections.some((c) => c.kind === 'file') && <PriceListUploadersForm />}
     </div>
   );
 }
@@ -213,6 +215,123 @@ function ConnectionSettingsForm({ connection: c, onSaved }: { connection: Vendor
             {saving ? <><Loader2 size={14} className="animate-spin inline mr-1" />Saving…</> : 'Save Changes'}
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Price-list connections (Midwich): no schedule or API settings ──────────
+
+function PriceListSettingsForm({ connection: c, onSaved }: { connection: VendorConnection; onSaved: (c: VendorConnection) => void }) {
+  const [threshold, setThreshold] = useState(c.change_threshold_pct);
+  const [recompute, setRecompute] = useState(c.recompute_sell_price);
+  const [everyDays, setEveryDays] = useState<number | ''>(c.expected_every_days ?? '');
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const dirty = threshold !== c.change_threshold_pct || recompute !== c.recompute_sell_price || (everyDays || null) !== c.expected_every_days;
+  const label = 'text-sm font-medium text-text-primary';
+  const hint = 'text-xs text-text-secondary mt-0.5 block';
+
+  const saveForm = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      onSaved(await saveConnectionSettings(c.id, {
+        change_threshold_pct: threshold, recompute_sell_price: recompute, expected_every_days: everyDays || null,
+      }));
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="border border-border rounded-lg p-4">
+      <div className="mb-4">
+        <div className="text-sm font-semibold text-navy">{c.display_name}</div>
+        <div className="text-xs text-text-secondary">Maintains {c.vendor_name} pricing from uploaded price lists (no API, no schedule).</div>
+      </div>
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        <label className="block">
+          <span className={label}>Hold changes bigger than (±%)</span>
+          <input type="number" min={1} max={500} className="input mt-1.5" value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} />
+          <span className={hint}>Bigger dealer-cost moves wait on the Products page for approval.</span>
+        </label>
+        <label className="block">
+          <span className={label}>Expect a new price list every (days)</span>
+          <input type="number" min={1} max={366} className="input mt-1.5" value={everyDays}
+            onChange={(e) => setEveryDays(e.target.value === '' ? '' : Number(e.target.value))} />
+          <span className={hint}>The Products page shows Overdue after this many days.</span>
+        </label>
+        <label className="flex items-start gap-2 text-sm pt-6">
+          <input type="checkbox" className="mt-0.5" checked={recompute} onChange={(e) => setRecompute(e.target.checked)} />
+          <span>
+            <span className="font-medium text-text-primary">Move the sell price with cost</span>
+            <span className={hint}>Keeps each product's current price-to-cost ratio.</span>
+          </span>
+        </label>
+      </div>
+      <div className="flex items-center justify-end gap-3 mt-5 pt-4 border-t border-border">
+        {error && <span className="text-sm text-red-700">{error}</span>}
+        {saved && <span className="text-sm text-green-600">Saved</span>}
+        <button onClick={saveForm} disabled={saving || !dirty} className="btn-primary disabled:opacity-50">
+          {saving ? <><Loader2 size={14} className="animate-spin inline mr-1" />Saving…</> : 'Save Changes'}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PriceListUploadersForm() {
+  const [value, setValue] = useState<string | null>(null);
+  const [initial, setInitial] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchPriceListUploaders().then((v) => { setValue(v); setInitial(v); }).catch((e) => setError(e.message));
+  }, []);
+
+  const saveForm = async () => {
+    if (value === null) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const clean = value.split(',').map((x) => x.trim()).filter(Boolean).join(', ');
+      await savePriceListUploaders(clean);
+      setValue(clean);
+      setInitial(clean);
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2000);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="border border-border rounded-lg p-4">
+      <label className="block">
+        <span className="text-sm font-medium text-text-primary">People who can upload price lists</span>
+        <input className="input mt-1.5" value={value ?? ''} disabled={value === null} onChange={(e) => setValue(e.target.value)}
+          placeholder="Emails, comma-separated" />
+        <span className="text-xs text-text-secondary mt-0.5 block">
+          They can upload a price list, run the dry run and apply it on Products → Vendor Connections. Approving held
+          changes, adding brands to the catalog, matching SKUs and removing products stay with admins. Admins can always upload.
+        </span>
+      </label>
+      <div className="flex items-center justify-end gap-3 mt-3">
+        {error && <span className="text-sm text-red-700">{error}</span>}
+        {saved && <span className="text-sm text-green-600">Saved</span>}
+        <button onClick={saveForm} disabled={saving || value === null || value === initial} className="btn-primary disabled:opacity-50">
+          {saving ? <><Loader2 size={14} className="animate-spin inline mr-1" />Saving…</> : 'Save'}
+        </button>
       </div>
     </div>
   );

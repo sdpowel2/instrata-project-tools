@@ -16,6 +16,7 @@ import { CatalogImportModal } from '../components/CatalogImportModal';
 import { CutsheetMyUploadsSection } from './CutsheetMyUploads';
 import { CutsheetRepositorySection } from './CutsheetRepository';
 import { VendorConnectionsSection } from '../components/vendors/VendorConnectionsSection';
+import { canUploadPriceLists } from '../lib/vendorConnections';
 
 type TabKey = 'repository' | 'uploads' | 'catalog' | 'vendors';
 
@@ -35,7 +36,15 @@ const TABS: TabDef[] = [
 
 export function ProductsPage() {
   const { isAdmin } = useAuth();
-  const visibleTabs = TABS.filter((t) => !t.adminOnly || isAdmin);
+  // People on the price-list allow-list also get Vendor Connections (price lists only).
+  const [canUpload, setCanUpload] = useState(false);
+  useEffect(() => {
+    if (isAdmin || !isSupabaseConfigured) return;
+    let live = true;
+    canUploadPriceLists().then((ok) => { if (live) setCanUpload(ok); }).catch(() => {});
+    return () => { live = false; };
+  }, [isAdmin]);
+  const visibleTabs = TABS.filter((t) => !t.adminOnly || isAdmin || (t.key === 'vendors' && canUpload));
   const [active, setActive] = useState<TabKey>('repository');
 
   return (
@@ -71,7 +80,7 @@ export function ProductsPage() {
       {active === 'repository' && <CutsheetRepositorySection />}
       {active === 'uploads'    && <CutsheetMyUploadsSection />}
       {active === 'catalog'    && isAdmin && <ProductCatalogSection />}
-      {active === 'vendors'    && isAdmin && <VendorConnectionsSection />}
+      {active === 'vendors'    && (isAdmin || canUpload) && <VendorConnectionsSection isAdmin={isAdmin} />}
     </div>
   );
 }
