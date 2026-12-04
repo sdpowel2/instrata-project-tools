@@ -59,7 +59,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // ── Types mirrored from the tables ──────────────────────────────────────────
 
 interface Connection {
-  id: string; key: string; display_name: string; vendor_name: string; environment: VendorEnvironment;
+  id: string; key: string; kind: 'api' | 'file'; display_name: string; vendor_name: string; environment: VendorEnvironment;
   enabled: boolean; apply_mode: 'auto' | 'dry_run'; price_type: string; capture_promo: boolean;
 }
 
@@ -255,6 +255,8 @@ async function processRun(supabase: SupabaseClient, runId: string, budgetMs = RU
 
   const { data: connRow } = await supabase.from('vendor_connections').select('*').eq('id', run.connection_id).single();
   const conn = connRow as Connection;
+  // Price-list (file) runs are driven by the page through SQL, not by this function.
+  if (conn.kind === 'file') return;
   const connector = CONNECTORS[conn.key];
   if (!connector) return finishRun(supabase, run, 'failed', `No connector module for "${conn.key}"`);
   const missing = connector.missingSecrets(env, run.environment);
@@ -370,14 +372,16 @@ async function opTest(supabase: SupabaseClient, conn: Connection, body: any) {
 
 async function opTick(supabase: SupabaseClient) {
   const nowIso = new Date().toISOString();
-  const { data: due } = await supabase.from('vendor_connections').select('*').eq('enabled', true).lte('next_run_at', nowIso);
+  const { data: due } = await supabase.from('vendor_connections').select('*')
+    .eq('enabled', true).eq('kind', 'api').lte('next_run_at', nowIso);
   const started: string[] = [];
   for (const conn of (due ?? []) as Connection[]) {
     const { run } = await createRun(supabase, conn, 'scheduled', conn.apply_mode === 'auto' ? 'apply' : 'dry_run', null);
     await supabase.rpc('vendor_schedule_next', { p_connection_id: conn.id });
     if (run) started.push(run.id);
   }
-  const { data: active } = await supabase.from('vendor_sync_runs').select('id').in('status', ['queued', 'running']);
+  const { data: active } = await supabase.from('vendor_sync_runs')
+    .select('id, vendor_connections!inner(kind)').in('status', ['queued', 'running']).eq('vendor_connections.kind', 'api');
   const ids = (active ?? []).map((r: { id: string }) => r.id);
   background((async () => { for (const id of ids) await processRun(supabase, id); })());
   return json({ ok: true, started, active: ids.length });
@@ -417,6 +421,7 @@ serve(async (req) => {
   const { data: connRow } = await supabase.from('vendor_connections').select('*').eq('id', body.connectionId ?? '').maybeSingle();
   if (!connRow) return json({ error: 'Unknown connection' }, 404);
   const conn = connRow as Connection;
+  if (conn.kind === 'file' && op !== 'cancel') return json({ error: `${conn.display_name} is updated from uploaded price lists` }, 400);
 
   switch (op) {
     case 'test':

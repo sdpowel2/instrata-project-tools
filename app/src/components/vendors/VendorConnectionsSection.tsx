@@ -1,47 +1,27 @@
-// Products → Vendor Connections (admin only).
-// One card per partner-API connection: status, test, run now / dry run, live
-// progress, run history with price changes, and a Needs Attention area (held
-// big changes, products needing a SKU picked, not found / not authorized).
-// Schedules are edited under Settings → Vendor Connections.
+// Products → Vendor Connections.
+// API connections (TD SYNNEX): status, test, run now / dry run, live progress,
+// run history with price changes, and a Needs Attention area (held big
+// changes, products needing a SKU picked, not found / not authorized, with
+// catalog actions). Schedules are edited under Settings → Vendor Connections.
+// File connections (Midwich) render PriceListCard: monthly price-list uploads.
+// Admins see everything; people on the price-list allow-list see only the
+// price-list cards, without the admin-only actions.
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
-  AlertTriangle, CheckCircle2, Download, FlaskConical, Loader2, Play, PlugZap, RefreshCw,
-  Settings as SettingsIcon, Square, XCircle,
+  CheckCircle2, FlaskConical, Loader2, Play, PlugZap, RefreshCw, Settings as SettingsIcon, Square, XCircle,
 } from 'lucide-react';
 import {
-  cancelRun, countHeld, decideChanges, describeSchedule, fetchConnections, fetchConnectorStatus, fetchHeldChanges,
-  fetchMapByStatus, fetchMapCounts, fetchRunChanges, fetchRuns, setIgnored, setManualSku, startRun, testConnection,
-  MAP_STATUS_LABELS,
-  type ConnectorStatus, type MapStatus, type RunChangeFilter, type TestResult, type VendorConnection, type VendorPriceChange,
-  type VendorSkuMapRow, type VendorSyncRun,
+  cancelRun, countHeld, describeSchedule, fetchConnections, fetchConnectorStatus, fetchMapCounts, fetchRuns,
+  startRun, testConnection,
+  type ConnectorStatus, type MapStatus, type TestResult, type VendorConnection, type VendorSyncRun,
 } from '../../lib/vendorConnections';
+import { Badge, CatalogChanges, HeldChanges, MapList, RunHistory } from './vendorUi';
+import { money, td, th, when } from './vendorFormat';
+import { PriceListCard } from './PriceListCard';
 
-const money = (n: number | null | undefined) =>
-  n === null || n === undefined ? '—' : `$${Number(n).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-const pct = (n: number | null | undefined) =>
-  n === null || n === undefined ? '—' : `${n > 0 ? '+' : ''}${Number(n).toFixed(1)}%`;
-const when = (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString() : '—');
-const th = 'px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-text-secondary text-left';
-const td = 'px-3 py-2';
-
-function Badge({ tone, children }: { tone: 'green' | 'amber' | 'navy' | 'gray' | 'red'; children: React.ReactNode }) {
-  const tones = {
-    green: 'bg-green-50 text-green-700 border-green-200',
-    amber: 'bg-amber-50 text-amber-700 border-amber-200',
-    navy: 'bg-navy/10 text-navy border-navy/20',
-    gray: 'bg-gray-50 text-text-secondary border-border',
-    red: 'bg-red-50 text-red-700 border-red-200',
-  };
-  return <span className={`inline-flex items-center gap-1 text-[11px] font-semibold rounded border px-1.5 py-0.5 ${tones[tone]}`}>{children}</span>;
-}
-
-const RUN_TONE: Record<string, 'green' | 'amber' | 'navy' | 'gray' | 'red'> = {
-  completed: 'green', running: 'navy', queued: 'navy', failed: 'red', canceled: 'gray',
-};
-
-export function VendorConnectionsSection() {
+export function VendorConnectionsSection({ isAdmin = true }: { isAdmin?: boolean }) {
   const [connections, setConnections] = useState<VendorConnection[] | null>(null);
   const [status, setStatus] = useState<ConnectorStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -53,19 +33,21 @@ export function VendorConnectionsSection() {
     } catch (e) {
       setError((e as Error).message);
     }
-    fetchConnectorStatus().then(setStatus).catch(() => setStatus(null));
-  }, []);
+    if (isAdmin) fetchConnectorStatus().then(setStatus).catch(() => setStatus(null));
+  }, [isAdmin]);
 
   useEffect(() => {
     let cancelled = false;
     fetchConnections()
       .then((c) => { if (!cancelled) setConnections(c); })
       .catch((e) => { if (!cancelled) setError(e.message); });
-    fetchConnectorStatus()
-      .then((s) => { if (!cancelled) setStatus(s); })
-      .catch(() => { if (!cancelled) setStatus(null); });
+    if (isAdmin) {
+      fetchConnectorStatus()
+        .then((s) => { if (!cancelled) setStatus(s); })
+        .catch(() => { if (!cancelled) setStatus(null); });
+    }
     return () => { cancelled = true; };
-  }, []);
+  }, [isAdmin]);
 
   if (error) {
     return (
@@ -84,19 +66,22 @@ export function VendorConnectionsSection() {
           <div className="min-w-0 flex-1">
             <div className="text-base font-semibold text-navy">Vendor Connections</div>
             <p className="text-xs text-fg-2 mt-0.5 max-w-3xl">
-              Live pricing from distributor partner APIs. Each connection refreshes its vendor's price on every catalog
-              product that carries it (preferred or alternate), re-ranks the vendors and updates the catalog cost and sell price.
-              Changes larger than the connection's threshold wait here for approval.
+              Distributor pricing for the catalog, from partner APIs (refreshed on a schedule) or monthly price lists
+              (uploaded here). Each connection updates its vendor's price on every catalog product that carries it, re-ranks
+              the vendors and updates the catalog cost and sell price. Changes larger than the threshold wait for approval.
             </p>
           </div>
-          <Link to="/settings#vendor-connections" className="btn-secondary flex items-center gap-2 text-sm">
-            <SettingsIcon size={14} /> Schedule &amp; settings
-          </Link>
+          {isAdmin && (
+            <Link to="/settings#vendor-connections" className="btn-secondary flex items-center gap-2 text-sm">
+              <SettingsIcon size={14} /> Schedule &amp; settings
+            </Link>
+          )}
         </div>
       </div>
 
-      {connections.map((c) => (
-        <ConnectionCard key={c.id} connection={c} status={status} onChanged={load} />
+      {connections.filter((c) => isAdmin || c.kind === 'file').map((c) => (c.kind === 'file'
+        ? <PriceListCard key={c.id} connection={c} isAdmin={isAdmin} onChanged={load} />
+        : <ConnectionCard key={c.id} connection={c} status={status} onChanged={load} />
       ))}
     </div>
   );
@@ -104,7 +89,7 @@ export function VendorConnectionsSection() {
 
 // ── One connection ──────────────────────────────────────────────────────────
 
-type CardTab = 'runs' | 'held' | 'ambiguous' | 'not_found' | 'flagged';
+type CardTab = 'runs' | 'held' | 'ambiguous' | 'not_found' | 'flagged' | 'changes';
 
 function ConnectionCard({ connection: c, status, onChanged }: {
   connection: VendorConnection; status: ConnectorStatus | null; onChanged: () => void;
@@ -171,6 +156,7 @@ function ConnectionCard({ connection: c, status, onChanged }: {
     { key: 'not_found', label: 'Not found', count: counts.not_found ?? 0 },
     { key: 'flagged', label: 'Not authorized / discontinued',
       count: (counts.not_authorized ?? 0) + (counts.discontinued ?? 0) + (counts.inactive ?? 0) },
+    { key: 'changes', label: 'Catalog changes' },
   ];
 
   return (
@@ -308,9 +294,10 @@ function ConnectionCard({ connection: c, status, onChanged }: {
       <div className="p-4">
         {tab === 'runs' && <RunHistory runs={runs} threshold={c.change_threshold_pct} />}
         {tab === 'held' && <HeldChanges connectionId={c.id} threshold={c.change_threshold_pct} onDecided={refresh} />}
-        {tab === 'ambiguous' && <MapList connectionId={c.id} statuses={['ambiguous']} onChanged={refresh} />}
-        {tab === 'not_found' && <MapList connectionId={c.id} statuses={['not_found', 'ignored']} onChanged={refresh} />}
-        {tab === 'flagged' && <MapList connectionId={c.id} statuses={['not_authorized', 'discontinued', 'inactive']} onChanged={refresh} />}
+        {tab === 'ambiguous' && <MapList connectionId={c.id} vendorName={c.vendor_name} isAdmin statuses={['ambiguous']} onChanged={refresh} />}
+        {tab === 'not_found' && <MapList connectionId={c.id} vendorName={c.vendor_name} isAdmin statuses={['not_found', 'ignored']} onChanged={refresh} />}
+        {tab === 'flagged' && <MapList connectionId={c.id} vendorName={c.vendor_name} isAdmin statuses={['not_authorized', 'discontinued', 'inactive']} onChanged={refresh} />}
+        {tab === 'changes' && <CatalogChanges connectionId={c.id} onChanged={refresh} />}
       </div>
     </div>
   );
@@ -389,334 +376,3 @@ function RunProgress({ run }: { run: VendorSyncRun }) {
   );
 }
 
-// ── Run history ─────────────────────────────────────────────────────────────
-
-function RunHistory({ runs, threshold }: { runs: VendorSyncRun[] | null; threshold: number }) {
-  const [open, setOpen] = useState<string | null>(null);
-  if (!runs) return <Loader2 size={16} className="animate-spin text-navy" />;
-  if (runs.length === 0) return <p className="text-sm text-text-secondary">No runs yet. Use Test connection, then Dry run.</p>;
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-sm">
-        <thead><tr className="border-b border-border">
-          <th className={th}>Started</th><th className={th}>Trigger</th><th className={th}>Mode</th><th className={th}>Status</th>
-          <th className={`${th} text-right`}>Products</th><th className={`${th} text-right`}>Changed</th>
-          <th className={`${th} text-right`}>Held</th><th className={`${th} text-right`}>Unchanged</th>
-          <th className={`${th} text-right`}>Need SKU</th><th className={`${th} text-right`}>Not found</th>
-          <th className={`${th} text-right`}>API calls</th>
-        </tr></thead>
-        <tbody>
-          {runs.map((r) => (
-            <Fragment key={r.id}>
-              <tr
-                className="border-b border-border hover:bg-gray-50 cursor-pointer"
-                onClick={() => setOpen(open === r.id ? null : r.id)}
-              >
-                <td className={`${td} whitespace-nowrap`}>{when(r.started_at ?? r.created_at)}</td>
-                <td className={td}>{r.trigger === 'scheduled' ? 'Scheduled' : 'Manual'}</td>
-                <td className={td}>{r.mode === 'dry_run' ? 'Dry run' : 'Apply'}{r.environment === 'sandbox' ? ' (sandbox)' : ''}</td>
-                <td className={td}>
-                  <Badge tone={RUN_TONE[r.status] ?? 'gray'}>{r.status}</Badge>
-                  {r.error && <span className="ml-1.5 text-xs text-red-700" title={r.error}><AlertTriangle size={12} className="inline" /></span>}
-                </td>
-                <td className={`${td} text-right`}>{r.processed.toLocaleString()}{r.total_items ? ` / ${r.total_items.toLocaleString()}` : ''}</td>
-                <td className={`${td} text-right font-semibold`}>{r.changed.toLocaleString()}</td>
-                <td className={`${td} text-right`}>{r.held.toLocaleString()}</td>
-                <td className={`${td} text-right`}>{r.unchanged.toLocaleString()}</td>
-                <td className={`${td} text-right`}>{r.ambiguous.toLocaleString()}</td>
-                <td className={`${td} text-right`}>{r.not_found.toLocaleString()}</td>
-                <td className={`${td} text-right`}>{r.api_calls.toLocaleString()}</td>
-              </tr>
-              {open === r.id && (
-                <tr className="border-b border-border bg-gray-50/60">
-                  <td colSpan={11} className="p-3">
-                    {r.error && <div className="text-xs text-red-700 mb-2">Error: {r.error}</div>}
-                    <RunChanges run={r} threshold={threshold} />
-                  </td>
-                </tr>
-              )}
-            </Fragment>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-type ChangeFilter = RunChangeFilter;
-
-/** Badge text for a change: dry-run rows over the threshold read "would hold". */
-function stateLabel(c: VendorPriceChange, threshold?: number) {
-  if (c.state === 'dry_run' && threshold !== undefined && c.pct_change !== null && Math.abs(c.pct_change) > threshold) return 'would hold';
-  return c.state.replace('_', ' ');
-}
-
-function exportCsv(name: string, changes: VendorPriceChange[]) {
-  const head = ['Manufacturer', 'Model', 'Vendor SKU', 'Old dealer cost', 'New dealer cost', 'Change %', 'Old promo', 'New promo',
-    'Old MSRP', 'New MSRP', 'Old preferred', 'New preferred', 'Old sell price', 'New sell price', 'State'];
-  const cell = (v: unknown) => {
-    const s = v === null || v === undefined ? '' : String(v);
-    return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-  };
-  const lines = changes.map((c) => [c.product?.manufacturer, c.product?.model_number, c.vendor_sku, c.old_dealer_cost, c.new_dealer_cost,
-    c.pct_change, c.old_promo_cost, c.new_promo_cost, c.old_msrp, c.new_msrp, c.old_preferred_vendor, c.new_preferred_vendor,
-    c.old_unit_price, c.new_unit_price, c.state].map(cell).join(','));
-  const blob = new Blob([[head.join(','), ...lines].join('\n')], { type: 'text/csv' });
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(a.href);
-}
-
-function RunChanges({ run, threshold }: { run: VendorSyncRun; threshold: number }) {
-  const [filter, setFilter] = useState<ChangeFilter>('all');
-  const [search, setSearch] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  // Rows are kept with the query they answer, so a filter switch shows the spinner.
-  const key = `${run.id}|${filter}|${threshold}`;
-  const [loaded, setLoaded] = useState<{ key: string; rows: VendorPriceChange[] } | null>(null);
-  const changes = loaded?.key === key ? loaded.rows : null;
-
-  useEffect(() => {
-    let live = true;
-    fetchRunChanges(run.id, filter, threshold)
-      .then((rows) => { if (live) setLoaded({ key: `${run.id}|${filter}|${threshold}`, rows }); })
-      .catch((e) => { if (live) setError(e.message); });
-    return () => { live = false; };
-  }, [run.id, filter, threshold]);
-
-  const shown = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    return (changes ?? []).filter((c) =>
-      !term || `${c.product?.manufacturer} ${c.product?.model_number} ${c.vendor_sku}`.toLowerCase().includes(term));
-  }, [changes, search]);
-
-  if (error) return <p className="text-xs text-red-700">{error}</p>;
-  if (!changes) return <Loader2 size={16} className="animate-spin text-navy" />;
-  const empty = changes.length === 0 && filter === 'all';
-  if (empty) return <p className="text-xs text-text-secondary">No price changes in this run.</p>;
-
-  return (
-    <div>
-      <div className="flex items-center gap-2 flex-wrap mb-2">
-        {(['all', 'up', 'down', 'flip', 'held'] as ChangeFilter[]).map((f) => (
-          <button key={f} onClick={() => setFilter(f)}
-            className={`text-xs rounded-full px-2.5 py-1 border ${filter === f ? 'bg-navy text-white border-navy' : 'bg-white border-border text-text-secondary'}`}>
-            {{ all: 'All', up: 'Increases', down: 'Decreases', flip: 'Preferred vendor changed', held: run.mode === 'dry_run' ? 'Would hold' : `Over ±${threshold}%` }[f]}
-          </button>
-        ))}
-        <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search manufacturer / model" className="input text-xs py-1 w-56" />
-        <span className="text-xs text-text-secondary">{shown.length.toLocaleString()} of {changes.length.toLocaleString()}{changes.length === 1000 ? ' (first 1,000)' : ''}</span>
-        <button onClick={() => exportCsv(`vendor-price-changes-${run.id.slice(0, 8)}.csv`, shown)}
-          className="ml-auto text-xs flex items-center gap-1 text-navy hover:underline">
-          <Download size={12} /> CSV
-        </button>
-      </div>
-      <ChangeTable changes={shown.slice(0, 300)} threshold={run.mode === 'dry_run' ? threshold : undefined} />
-      {shown.length > 300 && <p className="text-xs text-text-secondary mt-1">Showing the first 300 — export CSV for all of them.</p>}
-    </div>
-  );
-}
-
-function ChangeTable({ changes, selected, onToggle, threshold }: {
-  changes: VendorPriceChange[]; selected?: Set<string>; onToggle?: (id: string) => void;
-  /** Set for dry runs: rows over it are labelled "would hold". */
-  threshold?: number;
-}) {
-  return (
-    <div className="overflow-x-auto bg-white border border-border rounded-lg">
-      <table className="w-full text-xs">
-        <thead className="bg-gray-50"><tr>
-          {onToggle && <th className={th} />}
-          <th className={th}>Product</th><th className={th}>SKU</th>
-          <th className={`${th} text-right`}>Dealer cost</th><th className={`${th} text-right`}>Change</th>
-          <th className={`${th} text-right`}>Promo</th><th className={th}>Preferred vendor</th>
-          <th className={`${th} text-right`}>Sell price</th><th className={th}>State</th>
-        </tr></thead>
-        <tbody>
-          {changes.map((c) => {
-            const up = (c.pct_change ?? 0) > 0;
-            return (
-              <tr key={c.id} className="border-t border-border">
-                {onToggle && (
-                  <td className={td}><input type="checkbox" checked={selected?.has(c.id) ?? false} onChange={() => onToggle(c.id)} /></td>
-                )}
-                <td className={td}>
-                  <div className="font-medium text-text-primary">{c.product?.manufacturer} {c.product?.model_number}</div>
-                  <div className="text-text-secondary truncate max-w-[280px]" title={c.product?.description ?? ''}>{c.product?.description}</div>
-                </td>
-                <td className={`${td} font-mono`}>{c.vendor_sku ?? '—'}</td>
-                <td className={`${td} text-right whitespace-nowrap`}>{money(c.old_dealer_cost)} → <span className="font-semibold">{money(c.new_dealer_cost)}</span></td>
-                <td className={`${td} text-right font-semibold ${up ? 'text-red-700' : 'text-green-700'}`}>{pct(c.pct_change)}</td>
-                <td className={`${td} text-right whitespace-nowrap`}>
-                  {c.old_promo_cost === c.new_promo_cost ? money(c.new_promo_cost) : <>{money(c.old_promo_cost)} → {money(c.new_promo_cost)}</>}
-                </td>
-                <td className={`${td} whitespace-nowrap`}>
-                  {c.preferred_changed ? <span className="font-semibold text-orange">{c.old_preferred_vendor} → {c.new_preferred_vendor}</span> : (c.new_preferred_vendor ?? c.old_preferred_vendor ?? '—')}
-                </td>
-                <td className={`${td} text-right whitespace-nowrap`}>
-                  {c.new_unit_price !== null && c.new_unit_price !== c.old_unit_price
-                    ? <>{money(c.old_unit_price)} → {money(c.new_unit_price)}</> : money(c.old_unit_price)}
-                </td>
-                <td className={td}>
-                  {(() => {
-                    const label = stateLabel(c, threshold);
-                    const tone = c.state === 'held' || label === 'would hold' ? 'amber' : c.state === 'applied' || c.state === 'approved' ? 'green' : 'gray';
-                    return <Badge tone={tone}>{label}</Badge>;
-                  })()}
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
-// ── Held changes ────────────────────────────────────────────────────────────
-
-function HeldChanges({ connectionId, threshold, onDecided }: { connectionId: string; threshold: number; onDecided: () => void }) {
-  const [changes, setChanges] = useState<VendorPriceChange[] | null>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState(false);
-  const [note, setNote] = useState<string | null>(null);
-
-  const load = useCallback(() => {
-    fetchHeldChanges(connectionId).then((c) => { setChanges(c); setSelected(new Set()); }).catch((e) => setNote(e.message));
-  }, [connectionId]);
-  useEffect(() => { load(); }, [load]);
-
-  const decide = async (approve: boolean) => {
-    setBusy(true);
-    try {
-      const r = await decideChanges([...selected], approve);
-      setNote(`${approve ? 'Approved' : 'Rejected'} ${r.decided}.${r.superseded ? ` ${r.superseded} had a newer price already and were skipped.` : ''}`);
-      load();
-      onDecided();
-    } catch (e) {
-      setNote((e as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (!changes) return <Loader2 size={16} className="animate-spin text-navy" />;
-  if (changes.length === 0) return <p className="text-sm text-text-secondary">Nothing held. Changes over ±{threshold}% show up here for approval.</p>;
-
-  const allSelected = selected.size === changes.length;
-  return (
-    <div>
-      <div className="flex items-center gap-2 mb-2 flex-wrap">
-        <label className="text-xs flex items-center gap-1.5">
-          <input type="checkbox" checked={allSelected} onChange={() => setSelected(allSelected ? new Set() : new Set(changes.map((c) => c.id)))} />
-          Select all ({changes.length.toLocaleString()})
-        </label>
-        <button onClick={() => decide(true)} disabled={busy || selected.size === 0} className="btn-primary text-xs py-1 disabled:opacity-50">
-          Approve {selected.size || ''}
-        </button>
-        <button onClick={() => decide(false)} disabled={busy || selected.size === 0} className="btn-secondary text-xs py-1 disabled:opacity-50">
-          Reject {selected.size || ''}
-        </button>
-        {busy && <Loader2 size={14} className="animate-spin text-navy" />}
-        {note && <span className="text-xs text-text-secondary">{note}</span>}
-      </div>
-      <ChangeTable
-        changes={changes}
-        selected={selected}
-        onToggle={(id) => setSelected((s) => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; })}
-      />
-    </div>
-  );
-}
-
-// ── Mapping lists ───────────────────────────────────────────────────────────
-
-function MapList({ connectionId, statuses, onChanged }: { connectionId: string; statuses: MapStatus[]; onChanged: () => void }) {
-  const [rows, setRows] = useState<VendorSkuMapRow[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
-  const key = statuses.join(',');
-
-  const load = useCallback(() => {
-    Promise.all(key.split(',').map((s) => fetchMapByStatus(connectionId, s as MapStatus)))
-      .then((lists) => setRows(lists.flat()))
-      .catch((e) => setError(e.message));
-  }, [connectionId, key]);
-  useEffect(() => { load(); }, [load]);
-
-  const run = async (id: string, fn: () => Promise<void>) => {
-    setBusy(id);
-    try { await fn(); load(); onChanged(); } catch (e) { setError((e as Error).message); } finally { setBusy(null); }
-  };
-
-  if (error) return <p className="text-xs text-red-700">{error}</p>;
-  if (!rows) return <Loader2 size={16} className="animate-spin text-navy" />;
-  if (rows.length === 0) return <p className="text-sm text-text-secondary">Nothing here.</p>;
-
-  return (
-    <div className="space-y-2">
-      {statuses.includes('ambiguous') && (
-        <p className="text-xs text-text-secondary">
-          The vendor returned more than one SKU for these part numbers (or one from a different manufacturer). Pick the right one once;
-          after that the product is priced by that SKU.
-        </p>
-      )}
-      <div className="overflow-x-auto bg-white border border-border rounded-lg">
-        <table className="w-full text-xs">
-          <thead className="bg-gray-50"><tr>
-            <th className={th}>Product</th><th className={th}>Looked up as</th><th className={th}>Status</th>
-            <th className={th}>{statuses.includes('ambiguous') ? 'Candidates' : 'Vendor SKU'}</th>
-            <th className={th}>Last checked</th><th className={th} />
-          </tr></thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id} className="border-t border-border align-top">
-                <td className={td}>
-                  <div className="font-medium text-text-primary">{r.product?.manufacturer} {r.product?.model_number}</div>
-                  <div className="text-text-secondary truncate max-w-[260px]" title={r.product?.description ?? ''}>{r.product?.description}</div>
-                </td>
-                <td className={`${td} font-mono`}>{r.mfg_pn ?? '—'}</td>
-                <td className={td}>{MAP_STATUS_LABELS[r.status]}</td>
-                <td className={td}>
-                  {r.status === 'ambiguous' ? (
-                    <div className="space-y-1">
-                      {(r.candidates ?? []).map((cand, i) => (
-                        <div key={i} className="flex items-center gap-2">
-                          <button
-                            disabled={!!busy || !cand.sku}
-                            onClick={() => run(r.id, () => setManualSku(r.id, cand))}
-                            className="text-[11px] font-semibold text-navy border border-navy/30 rounded px-1.5 py-0.5 hover:bg-navy/5 disabled:opacity-50"
-                          >
-                            Use {cand.sku}
-                          </button>
-                          <span className="text-text-secondary">
-                            {cand.mfgPN} · code {cand.mfgCode ?? '?'} · {cand.status} · {money(cand.price)}
-                            {cand.description && <> · {cand.description}</>}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <span className="font-mono">{r.vendor_sku ?? '—'}</span>
-                  )}
-                </td>
-                <td className={`${td} whitespace-nowrap`}>{when(r.last_checked_at)}</td>
-                <td className={`${td} text-right whitespace-nowrap`}>
-                  {busy === r.id ? <Loader2 size={12} className="animate-spin inline" /> : r.status === 'ignored' ? (
-                    <button onClick={() => run(r.id, () => setIgnored(r.id, false))} className="text-[11px] text-navy hover:underline">Check again</button>
-                  ) : (
-                    <button onClick={() => run(r.id, () => setIgnored(r.id, true))} className="text-[11px] text-text-secondary hover:underline"
-                      title="Stop checking this product against this vendor">Ignore</button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-      {rows.length >= 500 && <p className="text-xs text-text-secondary">Showing the most recent 500.</p>}
-    </div>
-  );
-}

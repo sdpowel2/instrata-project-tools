@@ -177,7 +177,8 @@ function ReviewConfigSection() {
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
-    supabase.from('review_config').select('*').then(({ data }) => {
+    // vendor_price_list_users is edited under Vendor Connections.
+    supabase.from('review_config').select('*').neq('key', 'vendor_price_list_users').then(({ data }) => {
       if (data) {
         setConfig(data.map((r: any) => ({
           key: r.key, value: r.value, label: r.label, dataType: r.data_type,
@@ -1055,7 +1056,8 @@ export function SettingsPage() {
               <h2 className="text-base font-semibold text-navy">Vendor Connections</h2>
             </div>
             <p className="text-sm text-text-secondary mb-4">
-              How often each distributor API refreshes catalog pricing. Credentials are stored as server secrets, not here.
+              How often each distributor API refreshes catalog pricing, price-list guardrails, and who can upload price lists.
+              API credentials are stored as server secrets, not here.
             </p>
             <VendorConnectionsSettings />
           </div>
