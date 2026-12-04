@@ -69,7 +69,51 @@ export function chunk<T>(list: T[], size: number): T[][] {
  * de-duplicates repeats, so two catalog products sharing a part number
  * (different manufacturers) must go in different requests.
  */
+/**
+ * Part numbers likely to be rejected by a vendor API (spaces, odd characters:
+ * often a description typed into the part-number field). They are batched
+ * apart, in small batches, so one bad value can't fail a batch of good ones.
+ */
+export const SUSPECT_BATCH_SIZE = 5;
+export const isSuspectPn = (pn: string) => /\s/.test(pn) || /[^A-Za-z0-9._\-/#+]/.test(pn);
+
+/** PN lookup batches: clean part numbers first, then suspect ones in small batches. */
 export function planPnBatches(items: WorkItem[], size: number): WorkItem[][] {
+  const clean = items.filter((w) => !isSuspectPn(lookupPn(w)));
+  const suspect = items.filter((w) => isSuspectPn(lookupPn(w)));
+  return [...packPnBatches(clean, size), ...packPnBatches(suspect, Math.min(size, SUSPECT_BATCH_SIZE))];
+}
+
+/**
+ * Look items up; when the vendor rejects the whole request because of a bad
+ * item, split the batch in half and retry each half, down to single items.
+ * A single rejected item comes back as a "Not found" quote, so the run carries on.
+ */
+export async function lookupIsolatingRejects(
+  items: LookupItem[],
+  call: (items: LookupItem[]) => Promise<VendorQuote[]>,
+  isRejection: (e: unknown) => boolean,
+): Promise<VendorQuote[]> {
+  try {
+    return await call(items);
+  } catch (e) {
+    if (!isRejection(e) || items.length === 0) throw e;
+    if (items.length === 1) {
+      const i = items[0];
+      return [{
+        line: i.line, sku: null, mfgPN: i.mfgPN ?? null, mfgCode: null,
+        status: 'Not found (rejected by vendor)', description: (e as Error).message,
+        price: null, msrp: null, qty: null,
+      }];
+    }
+    const mid = Math.ceil(items.length / 2);
+    const left = await lookupIsolatingRejects(items.slice(0, mid), call, isRejection);
+    const right = await lookupIsolatingRejects(items.slice(mid), call, isRejection);
+    return [...left, ...right];
+  }
+}
+
+function packPnBatches(items: WorkItem[], size: number): WorkItem[][] {
   const batches: { items: WorkItem[]; pns: Set<string> }[] = [];
   for (const w of items) {
     const pn = normPn(lookupPn(w));

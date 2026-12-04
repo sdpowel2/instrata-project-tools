@@ -69,10 +69,16 @@ const strOrNull = (v: unknown): string | null => {
   return s === '' ? null : s;
 };
 
+// Whole-request rejections caused by a bad item (one bad part number fails all
+// 100 lines), e.g. "Client.InvalidMfgPartNumber — Found invalid mfgPN value".
+const ITEM_REJECTION = /Invalid(MfgPartNumber|Sku|SynnexSku|CustomerPartNo|PartNumber)|invalid (mfgPN|sku)/i;
+export const isItemRejection = (message: string) => ITEM_REJECTION.test(message);
+
 /** Parse a GetPriceAvailability response body. Throws on an in-body error. */
 export function parsePriceAvailability(body: any): VendorQuote[] {
   if (body?.errorMessage) {
-    throw new VendorApiError(`TD SYNNEX: ${body.errorMessage}${body.errorDetail ? ` — ${body.errorDetail}` : ''}`);
+    const msg = `TD SYNNEX: ${body.errorMessage}${body.errorDetail ? ` — ${body.errorDetail}` : ''}`;
+    throw new VendorApiError(msg, null, false, isItemRejection(msg));
   }
   const list = Array.isArray(body?.PriceAvailabilityList) ? body.PriceAvailabilityList : [];
   return list.map((r: any): VendorQuote => ({
@@ -153,7 +159,8 @@ export const tdsynnex: VendorConnector = {
       try { parsed = JSON.parse(text); } catch { /* fall through */ }
       if (!res.ok) {
         const why = parsed?.data?.errorMessage || parsed?.errorMessage || text.slice(0, 200) || res.statusText;
-        throw new VendorApiError(`TD SYNNEX ${res.status}: ${why}`, res.status);
+        const msg = `TD SYNNEX ${res.status}: ${why}`;
+        throw new VendorApiError(msg, res.status, false, res.status === 400 && isItemRejection(msg));
       }
       if (parsed === null) throw new VendorApiError(`TD SYNNEX returned a non-JSON body: ${text.slice(0, 120)}`);
       return parsePriceAvailability(parsed);

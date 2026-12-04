@@ -14,7 +14,7 @@ import {
   cancelRun, countHeld, decideChanges, describeSchedule, fetchConnections, fetchConnectorStatus, fetchHeldChanges,
   fetchMapByStatus, fetchMapCounts, fetchRunChanges, fetchRuns, setIgnored, setManualSku, startRun, testConnection,
   MAP_STATUS_LABELS,
-  type ConnectorStatus, type MapStatus, type TestResult, type VendorConnection, type VendorPriceChange,
+  type ConnectorStatus, type MapStatus, type RunChangeFilter, type TestResult, type VendorConnection, type VendorPriceChange,
   type VendorSkuMapRow, type VendorSyncRun,
 } from '../../lib/vendorConnections';
 
@@ -306,7 +306,7 @@ function ConnectionCard({ connection: c, status, onChanged }: {
       </div>
 
       <div className="p-4">
-        {tab === 'runs' && <RunHistory runs={runs} />}
+        {tab === 'runs' && <RunHistory runs={runs} threshold={c.change_threshold_pct} />}
         {tab === 'held' && <HeldChanges connectionId={c.id} threshold={c.change_threshold_pct} onDecided={refresh} />}
         {tab === 'ambiguous' && <MapList connectionId={c.id} statuses={['ambiguous']} onChanged={refresh} />}
         {tab === 'not_found' && <MapList connectionId={c.id} statuses={['not_found', 'ignored']} onChanged={refresh} />}
@@ -391,7 +391,7 @@ function RunProgress({ run }: { run: VendorSyncRun }) {
 
 // ── Run history ─────────────────────────────────────────────────────────────
 
-function RunHistory({ runs }: { runs: VendorSyncRun[] | null }) {
+function RunHistory({ runs, threshold }: { runs: VendorSyncRun[] | null; threshold: number }) {
   const [open, setOpen] = useState<string | null>(null);
   if (!runs) return <Loader2 size={16} className="animate-spin text-navy" />;
   if (runs.length === 0) return <p className="text-sm text-text-secondary">No runs yet. Use Test connection, then Dry run.</p>;
@@ -431,7 +431,7 @@ function RunHistory({ runs }: { runs: VendorSyncRun[] | null }) {
                 <tr className="border-b border-border bg-gray-50/60">
                   <td colSpan={11} className="p-3">
                     {r.error && <div className="text-xs text-red-700 mb-2">Error: {r.error}</div>}
-                    <RunChanges run={r} />
+                    <RunChanges run={r} threshold={threshold} />
                   </td>
                 </tr>
               )}
@@ -443,7 +443,13 @@ function RunHistory({ runs }: { runs: VendorSyncRun[] | null }) {
   );
 }
 
-type ChangeFilter = 'all' | 'up' | 'down' | 'flip' | 'held';
+type ChangeFilter = RunChangeFilter;
+
+/** Badge text for a change: dry-run rows over the threshold read "would hold". */
+function stateLabel(c: VendorPriceChange, threshold?: number) {
+  if (c.state === 'dry_run' && threshold !== undefined && c.pct_change !== null && Math.abs(c.pct_change) > threshold) return 'would hold';
+  return c.state.replace('_', ' ');
+}
 
 function exportCsv(name: string, changes: VendorPriceChange[]) {
   const head = ['Manufacturer', 'Model', 'Vendor SKU', 'Old dealer cost', 'New dealer cost', 'Change %', 'Old promo', 'New promo',
@@ -463,31 +469,33 @@ function exportCsv(name: string, changes: VendorPriceChange[]) {
   URL.revokeObjectURL(a.href);
 }
 
-function RunChanges({ run }: { run: VendorSyncRun }) {
-  const [changes, setChanges] = useState<VendorPriceChange[] | null>(null);
+function RunChanges({ run, threshold }: { run: VendorSyncRun; threshold: number }) {
   const [filter, setFilter] = useState<ChangeFilter>('all');
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
+  // Rows are kept with the query they answer, so a filter switch shows the spinner.
+  const key = `${run.id}|${filter}|${threshold}`;
+  const [loaded, setLoaded] = useState<{ key: string; rows: VendorPriceChange[] } | null>(null);
+  const changes = loaded?.key === key ? loaded.rows : null;
 
   useEffect(() => {
-    fetchRunChanges(run.id).then(setChanges).catch((e) => setError(e.message));
-  }, [run.id]);
+    let live = true;
+    fetchRunChanges(run.id, filter, threshold)
+      .then((rows) => { if (live) setLoaded({ key: `${run.id}|${filter}|${threshold}`, rows }); })
+      .catch((e) => { if (live) setError(e.message); });
+    return () => { live = false; };
+  }, [run.id, filter, threshold]);
 
   const shown = useMemo(() => {
     const term = search.trim().toLowerCase();
-    return (changes ?? []).filter((c) => {
-      if (filter === 'up' && !((c.pct_change ?? 0) > 0)) return false;
-      if (filter === 'down' && !((c.pct_change ?? 0) < 0)) return false;
-      if (filter === 'flip' && !c.preferred_changed) return false;
-      if (filter === 'held' && c.state !== 'held') return false;
-      if (term && !`${c.product?.manufacturer} ${c.product?.model_number} ${c.vendor_sku}`.toLowerCase().includes(term)) return false;
-      return true;
-    });
-  }, [changes, filter, search]);
+    return (changes ?? []).filter((c) =>
+      !term || `${c.product?.manufacturer} ${c.product?.model_number} ${c.vendor_sku}`.toLowerCase().includes(term));
+  }, [changes, search]);
 
   if (error) return <p className="text-xs text-red-700">{error}</p>;
   if (!changes) return <Loader2 size={16} className="animate-spin text-navy" />;
-  if (changes.length === 0) return <p className="text-xs text-text-secondary">No price changes in this run.</p>;
+  const empty = changes.length === 0 && filter === 'all';
+  if (empty) return <p className="text-xs text-text-secondary">No price changes in this run.</p>;
 
   return (
     <div>
@@ -495,7 +503,7 @@ function RunChanges({ run }: { run: VendorSyncRun }) {
         {(['all', 'up', 'down', 'flip', 'held'] as ChangeFilter[]).map((f) => (
           <button key={f} onClick={() => setFilter(f)}
             className={`text-xs rounded-full px-2.5 py-1 border ${filter === f ? 'bg-navy text-white border-navy' : 'bg-white border-border text-text-secondary'}`}>
-            {{ all: 'All', up: 'Increases', down: 'Decreases', flip: 'Preferred vendor changed', held: 'Held' }[f]}
+            {{ all: 'All', up: 'Increases', down: 'Decreases', flip: 'Preferred vendor changed', held: run.mode === 'dry_run' ? 'Would hold' : `Over ±${threshold}%` }[f]}
           </button>
         ))}
         <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search manufacturer / model" className="input text-xs py-1 w-56" />
@@ -505,14 +513,16 @@ function RunChanges({ run }: { run: VendorSyncRun }) {
           <Download size={12} /> CSV
         </button>
       </div>
-      <ChangeTable changes={shown.slice(0, 300)} />
+      <ChangeTable changes={shown.slice(0, 300)} threshold={run.mode === 'dry_run' ? threshold : undefined} />
       {shown.length > 300 && <p className="text-xs text-text-secondary mt-1">Showing the first 300 — export CSV for all of them.</p>}
     </div>
   );
 }
 
-function ChangeTable({ changes, selected, onToggle }: {
+function ChangeTable({ changes, selected, onToggle, threshold }: {
   changes: VendorPriceChange[]; selected?: Set<string>; onToggle?: (id: string) => void;
+  /** Set for dry runs: rows over it are labelled "would hold". */
+  threshold?: number;
 }) {
   return (
     <div className="overflow-x-auto bg-white border border-border rounded-lg">
@@ -549,7 +559,13 @@ function ChangeTable({ changes, selected, onToggle }: {
                   {c.new_unit_price !== null && c.new_unit_price !== c.old_unit_price
                     ? <>{money(c.old_unit_price)} → {money(c.new_unit_price)}</> : money(c.old_unit_price)}
                 </td>
-                <td className={td}><Badge tone={c.state === 'held' ? 'amber' : c.state === 'applied' || c.state === 'approved' ? 'green' : 'gray'}>{c.state.replace('_', ' ')}</Badge></td>
+                <td className={td}>
+                  {(() => {
+                    const label = stateLabel(c, threshold);
+                    const tone = c.state === 'held' || label === 'would hold' ? 'amber' : c.state === 'applied' || c.state === 'approved' ? 'green' : 'gray';
+                    return <Badge tone={tone}>{label}</Badge>;
+                  })()}
+                </td>
               </tr>
             );
           })}

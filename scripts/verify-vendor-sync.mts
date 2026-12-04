@@ -12,12 +12,12 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PGlite } from '../sync-engine/node_modules/@electric-sql/pglite/dist/index.js';
-import { buildRequest, parsePriceAvailability } from '../supabase/functions/vendor-price-sync/connectors/tdsynnex.ts';
+import { buildRequest, isItemRejection, parsePriceAvailability } from '../supabase/functions/vendor-price-sync/connectors/tdsynnex.ts';
 import {
   classifyStatus, groupByLine, planPnBatches, resolveMatch, splitWork, toLookupItems, normPn,
-  type MfgCodeIndex, type WorkItem,
+  isSuspectPn, lookupIsolatingRejects, mapStatusFor, SUSPECT_BATCH_SIZE, type MfgCodeIndex, type WorkItem,
 } from '../supabase/functions/vendor-price-sync/matching.ts';
-import type { VendorQuote } from '../supabase/functions/vendor-price-sync/connectors/types.ts';
+import { VendorApiError, type LookupItem, type VendorQuote } from '../supabase/functions/vendor-price-sync/connectors/types.ts';
 
 let failures = 0;
 function check(name: string, cond: boolean, detail = '') {
@@ -115,6 +115,17 @@ console.log('\nBatching');
     && batches.every((b) => new Set(b.map((w) => normPn(w.vendor_part_number))).size === b.length));
   check('batch size respected', planPnBatches(Array.from({ length: 250 }, (_, i) => work({ product_id: String(i), vendor_part_number: `P${i}` })), 100).map((b) => b.length).join() === '100,100,50');
 
+  // Suspect part numbers (spaces / odd characters) go last, in small batches.
+  check('suspect PN detection', isSuspectPn('PROART PF120 FAN PWM WHITE') && isSuspectPn('ABé') && !isSuspectPn('MB570LL/B-AX')
+    && !isSuspectPn('77Z00AA#ABA') && !isSuspectPn('AX43200S22D/16GK'));
+  const mixed = planPnBatches([
+    ...Array.from({ length: 150 }, (_, i) => work({ product_id: `c${i}`, vendor_part_number: `P${i}` })),
+    ...Array.from({ length: 7 }, (_, i) => work({ product_id: `s${i}`, vendor_part_number: `BAD PN ${i}` })),
+  ], 100);
+  check('suspects batched apart and small', mixed.map((b) => b.length).join() === `100,50,${SUSPECT_BATCH_SIZE},${7 - SUSPECT_BATCH_SIZE}`
+    && mixed.slice(0, 2).flat().every((w) => !isSuspectPn(w.vendor_part_number!))
+    && mixed.slice(2).flat().every((w) => isSuspectPn(w.vendor_part_number!)));
+
   const split = splitWork([work({ vendor_sku: '9' }), work({}), work({ skip: true }), work({ vendor_part_number: null, model_number: '' })]);
   check('split: sku / pn / skipped', split.bySku.length === 1 && split.byPn.length === 1 && split.skipped.length === 2);
 
@@ -124,9 +135,45 @@ console.log('\nBatching');
   check('unknown line number re-attached by part number', grouped.get(2)!.length === 1 && grouped.get(2)![0].sku === '3');
 }
 
+// ── 4b. Isolating rejected part numbers ─────────────────────────────────────
+console.log('\nRejected part numbers');
+{
+  check('TD SYNNEX invalid mfgPN is an item rejection', (() => {
+    try { parsePriceAvailability({ errorMessage: 'Client.InvalidMfgPartNumber', errorDetail: 'Found invalid mfgPN value,detail: ' }); return false; }
+    catch (e) { return e instanceof VendorApiError && e.itemRejected; }
+  })());
+  check('other in-body errors are not item rejections', (() => {
+    try { parsePriceAvailability({ errorMessage: 'Server.Unavailable' }); return false; }
+    catch (e) { return e instanceof VendorApiError && !e.itemRejected; }
+  })() && !isItemRejection('TD SYNNEX 401: unauthorized'));
+
+  // Fake vendor: rejects any request containing a part number with a space.
+  let calls = 0;
+  const fake = async (items: LookupItem[]): Promise<VendorQuote[]> => {
+    calls++;
+    if (items.some((i) => /\s/.test(i.mfgPN ?? ''))) throw new VendorApiError('TD SYNNEX: Client.InvalidMfgPartNumber', null, false, true);
+    return items.map((i) => q({ line: i.line, mfgPN: i.mfgPN!, sku: `S${i.line}`, price: 10 }));
+  };
+  const isRej = (e: unknown) => e instanceof VendorApiError && e.itemRejected;
+  const items: LookupItem[] = Array.from({ length: 100 }, (_, i) => ({ line: i + 1, mfgPN: i === 37 ? 'BAD PN' : `P${i}` }));
+  const out = await lookupIsolatingRejects(items, fake, isRej);
+  const bad = out.find((x) => x.line === 38)!;
+  check('one bad PN isolated, the other 99 priced', out.length === 100 && out.filter((x) => x.price === 10).length === 99
+    && classifyStatus(bad.status) === 'not_found' && mapStatusFor(bad) === 'not_found');
+  check('isolation stays cheap (< 16 calls for 1 bad in 100)', calls < 16, `calls=${calls}`);
+  const lines = groupByLine(items, out);
+  check('rejected PN resolves as not found', resolveMatch(work({ vendor_part_number: 'BAD PN' }), lines.get(38)!, new Map()).kind === 'not_found');
+
+  let threw = false;
+  try { await lookupIsolatingRejects(items, async () => { throw new VendorApiError('TD SYNNEX 500', 500, true); }, isRej); }
+  catch { threw = true; }
+  check('non-rejection errors still fail the call', threw);
+}
+
 // ── 5. SQL in PGlite ────────────────────────────────────────────────────────
 console.log('\nMigration (PGlite)');
 const MIGRATION = fileURLToPath(new URL('../supabase/migrations/add_vendor_connections.sql', import.meta.url));
+const FIX_DRY_RUN = fileURLToPath(new URL('../supabase/migrations/fix_vendor_dry_run_holds.sql', import.meta.url));
 const STUBS = `
   create role anon nologin; create role authenticated nologin; create role service_role nologin;
   create schema auth;
@@ -153,6 +200,7 @@ const STUBS = `
 const pg = new PGlite();
 await pg.exec(STUBS);
 await pg.exec(readFileSync(MIGRATION, 'utf8').replace(/create extension if not exists pg_net;/, ''));
+await pg.exec(readFileSync(FIX_DRY_RUN, 'utf8'));
 const one = async (sql: string, params: unknown[] = []) => (await pg.query<any>(sql, params)).rows[0];
 const all = async (sql: string, params: unknown[] = []) => (await pg.query<any>(sql, params)).rows;
 
@@ -289,6 +337,18 @@ const runDry = (await one(`insert into public.vendor_sync_runs (connection_id, t
   const v3 = await one(`select dealer_cost from public.product_vendor_pricing where product_id = $1`, [p3]);
   const ch = await one(`select state from public.vendor_price_changes where run_id = $1`, [runDry]);
   check('dry run: logged as dry_run, price untouched', r.r.changed === 1 && ch.state === 'dry_run' && Number(v3.dealer_cost) === 50);
+
+  // Over the threshold in a dry run: counted as held (not changed), logged as
+  // dry_run, catalog untouched, and a change already waiting for approval stays held.
+  const waiting = (await one(`insert into public.vendor_price_changes (run_id, connection_id, product_id, old_dealer_cost, new_dealer_cost, pct_change, state)
+    values ($1, $2, $3, 55, 150, 172.73, 'held') returning id`, [runApply, conn.id, p4])).id;
+  const r2 = await one(`select public.vendor_apply_prices($1, $2::jsonb) as r`, [runDry, JSON.stringify([{ product_id: p4, vendor_sku: '444', dealer_cost: 200 }])]);
+  check('dry run over threshold: counted as held, not changed', eq(r2.r, { changed: 0, unchanged: 0, held: 1, missing: 0 }), JSON.stringify(r2.r));
+  const ch4 = await one(`select state, pct_change from public.vendor_price_changes where run_id = $1 and product_id = $2`, [runDry, p4]);
+  const v4 = await one(`select dealer_cost from public.product_vendor_pricing where product_id = $1`, [p4]);
+  check('dry run over threshold: logged as dry_run, price untouched', ch4.state === 'dry_run' && Number(v4.dealer_cost) === 55, JSON.stringify([ch4, v4]));
+  check('dry run leaves a waiting held change alone', (await one(`select state from public.vendor_price_changes where id = $1`, [waiting])).state === 'held');
+  await pg.query(`delete from public.vendor_price_changes where id = $1`, [waiting]);
 }
 
 // Skip logic: recently not-found products are counted, not re-queried.

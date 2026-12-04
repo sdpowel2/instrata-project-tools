@@ -172,10 +172,22 @@ export async function fetchRuns(connectionId: string, limit = 20): Promise<Vendo
 
 const PRODUCT_JOIN = 'product:product_catalog(manufacturer, model_number, description)';
 
-export async function fetchRunChanges(runId: string, opts: { state?: ChangeState; limit?: number } = {}): Promise<VendorPriceChange[]> {
+export type RunChangeFilter = 'all' | 'up' | 'down' | 'flip' | 'held';
+
+/**
+ * A run's changes, filtered on the server so each filter sees its own first
+ * `limit` rows. 'held' = over the threshold (held in an apply run, would be
+ * held in a dry run).
+ */
+export async function fetchRunChanges(
+  runId: string, filter: RunChangeFilter = 'all', threshold = 40, limit = 1000,
+): Promise<VendorPriceChange[]> {
   let q = supabase.from('vendor_price_changes').select(`*, ${PRODUCT_JOIN}`).eq('run_id', runId);
-  if (opts.state) q = q.eq('state', opts.state);
-  const { data, error } = await q.order('pct_change', { ascending: false, nullsFirst: false }).limit(opts.limit ?? 1000);
+  if (filter === 'up') q = q.gt('pct_change', 0);
+  if (filter === 'down') q = q.lt('pct_change', 0);
+  if (filter === 'flip') q = q.eq('preferred_changed', true);
+  if (filter === 'held') q = q.or(`pct_change.gt.${threshold},pct_change.lt.${-threshold}`);
+  const { data, error } = await q.order('pct_change', { ascending: filter === 'down', nullsFirst: false }).limit(limit);
   if (error) throw new Error(error.message);
   return (data ?? []) as VendorPriceChange[];
 }

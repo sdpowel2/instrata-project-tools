@@ -49,10 +49,16 @@ export interface VendorConnector {
 export class VendorApiError extends Error {
   readonly status: number | null;
   readonly transient: boolean;
-  constructor(message: string, status: number | null = null, transient = false) {
+  /**
+   * The vendor rejected the whole request because of one or more bad items
+   * (e.g. an invalid part number). The engine splits the batch to isolate them.
+   */
+  readonly itemRejected: boolean;
+  constructor(message: string, status: number | null = null, transient = false, itemRejected = false) {
     super(message);
     this.name = 'VendorApiError';
     this.status = status;
     this.transient = transient;
+    this.itemRejected = itemRejected;
   }
 }

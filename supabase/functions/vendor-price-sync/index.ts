@@ -26,8 +26,8 @@ import { createClient, type SupabaseClient } from 'https://esm.sh/@supabase/supa
 import { tdsynnex } from './connectors/tdsynnex.ts';
 import { VendorApiError, type EnvGetter, type VendorConnector, type VendorEnvironment, type VendorQuote } from './connectors/types.ts';
 import {
-  candidateSummary, chunk, classifyStatus, groupByLine, lookupPn, mapStatusFor, normMfr, planPnBatches,
-  resolveMatch, splitWork, toLookupItems, type MfgCodeIndex, type WorkItem,
+  candidateSummary, chunk, classifyStatus, groupByLine, lookupIsolatingRejects, lookupPn, mapStatusFor, normMfr,
+  planPnBatches, resolveMatch, splitWork, toLookupItems, type MfgCodeIndex, type WorkItem,
 } from './matching.ts';
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
@@ -81,7 +81,12 @@ const COUNTER_KEYS: (keyof Counters)[] = ['matched', 'priced', 'changed', 'uncha
 class Caller {
   private last = 0;
   constructor(private connector: VendorConnector, private environment: VendorEnvironment, private counters?: Counters) {}
-  async lookup(items: Parameters<VendorConnector['lookup']>[2], priceType: string): Promise<VendorQuote[]> {
+  /** Lookup that isolates items the vendor rejects (bad part numbers) instead of failing the run. */
+  lookup(items: Parameters<VendorConnector['lookup']>[2], priceType: string): Promise<VendorQuote[]> {
+    return lookupIsolatingRejects(items, (part) => this.lookupOnce(part, priceType),
+      (e) => e instanceof VendorApiError && e.itemRejected);
+  }
+  private async lookupOnce(items: Parameters<VendorConnector['lookup']>[2], priceType: string): Promise<VendorQuote[]> {
     const wait = this.last + this.connector.minIntervalMs - Date.now();
     if (wait > 0) await sleep(wait);
     this.last = Date.now();
