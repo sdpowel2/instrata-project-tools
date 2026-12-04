@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Users, Shield, ShieldCheck, Loader2, Plus, Trash2, SlidersHorizontal, Briefcase, Warehouse as WarehouseIcon, Pencil, Bell, Link2, Unplug, Copy, Check, FileSpreadsheet } from 'lucide-react';
+import { Users, Shield, ShieldCheck, Loader2, Plus, Trash2, SlidersHorizontal, Briefcase, Warehouse as WarehouseIcon, Pencil, Bell, Link2, Unplug, Copy, Check, FileSpreadsheet, PlugZap } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useStore } from '../store';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
@@ -7,6 +7,7 @@ import { Modal } from '../components/Modal';
 import type { LaborRate, ReviewConfigEntry, Warehouse } from '../types';
 import { loadSpecialModels, saveSpecialModels, clearSpecialModelsCache } from '../lib/gmSettings';
 import { DEFAULT_SPECIAL_MODELS, type SpecialModels } from '../utils/grossMargin';
+import { VendorConnectionsSettings } from '../components/vendors/VendorConnectionsSettings';
 
 interface Profile {
   id: string;
@@ -1046,6 +1047,17 @@ export function SettingsPage() {
               <h2 className="text-base font-semibold text-navy">Gross Margin Form — Special Lines</h2>
             </div>
             <GmFormModelsSection />
+          </div>
+
+          <div id="vendor-connections" className="bg-white rounded-xl border border-border shadow-sm p-6 mb-6 scroll-mt-6">
+            <div className="flex items-center gap-2 mb-1">
+              <PlugZap size={18} className="text-navy" />
+              <h2 className="text-base font-semibold text-navy">Vendor Connections</h2>
+            </div>
+            <p className="text-sm text-text-secondary mb-4">
+              How often each distributor API refreshes catalog pricing. Credentials are stored as server secrets, not here.
+            </p>
+            <VendorConnectionsSettings />
           </div>
         </>
       )}
