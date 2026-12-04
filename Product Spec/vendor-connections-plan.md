@@ -1,7 +1,7 @@
 # Vendor Connections — Implementation Plan
 
 Branch: `feature/vendor-connections` (cut from `main`, 2026-12-02)
-Status: **Approved 2026-12-02 with the recommended defaults (§11). Phases 1–4 and 7 built on the branch (2026-12-02), migration applied and `vendor-price-sync` deployed to production 2026-12-03; credentials not set, schedule off.** Phase 0 (sandbox spike) is now the **Test connection** button, so it runs after the deploy instead of before it.
+Status: **Approved 2026-12-02 with the recommended defaults (§11). Phases 1–4 and 7 built on the branch (2026-12-02), migration applied and `vendor-price-sync` deployed to production 2026-12-03. Live 2026-12-04: production credentials set, dry run reviewed, auto-apply and the daily 2:00 AM ET schedule on.** Phase 0 (sandbox spike) is now the **Test connection** button, so it runs after the deploy instead of before it.
 
 **Build state (2026-12-02):**
 - Migration `supabase/migrations/add_vendor_connections.sql`.
