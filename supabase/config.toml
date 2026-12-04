@@ -55,3 +55,9 @@ verify_jwt = true
 
 [functions.sharepoint-project-files]
 verify_jwt = true
+
+# Vendor Connections: called by pg_cron (no JWT) for `tick`, which checks
+# x-vendor-sync-secret; every other op verifies the caller's JWT + admin role
+# inside the function.
+[functions.vendor-price-sync]
+verify_jwt = false

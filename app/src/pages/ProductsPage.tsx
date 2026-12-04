@@ -7,7 +7,7 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BookOpen, Upload, Database, Loader2, Plus, Search,
-  ChevronLeft, ChevronRight, ChevronDown, PackageSearch, AlertTriangle,
+  ChevronLeft, ChevronRight, ChevronDown, PackageSearch, AlertTriangle, PlugZap,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { supabase, isSupabaseConfigured } from '../lib/supabase';
@@ -15,8 +15,9 @@ import { PageHeader } from '../components/ui';
 import { CatalogImportModal } from '../components/CatalogImportModal';
 import { CutsheetMyUploadsSection } from './CutsheetMyUploads';
 import { CutsheetRepositorySection } from './CutsheetRepository';
+import { VendorConnectionsSection } from '../components/vendors/VendorConnectionsSection';
 
-type TabKey = 'repository' | 'uploads' | 'catalog';
+type TabKey = 'repository' | 'uploads' | 'catalog' | 'vendors';
 
 interface TabDef {
   key: TabKey;
@@ -29,6 +30,7 @@ const TABS: TabDef[] = [
   { key: 'repository', label: 'Cutsheet Repository', icon: BookOpen },
   { key: 'uploads',    label: 'My Uploads',          icon: Upload },
   { key: 'catalog',    label: 'Product Catalog',     icon: Database, adminOnly: true },
+  { key: 'vendors',    label: 'Vendor Connections',  icon: PlugZap,  adminOnly: true },
 ];
 
 export function ProductsPage() {
@@ -69,6 +71,7 @@ export function ProductsPage() {
       {active === 'repository' && <CutsheetRepositorySection />}
       {active === 'uploads'    && <CutsheetMyUploadsSection />}
       {active === 'catalog'    && isAdmin && <ProductCatalogSection />}
+      {active === 'vendors'    && isAdmin && <VendorConnectionsSection />}
     </div>
   );
 }

@@ -27,6 +27,11 @@
 //     and listed in the report.
 //   • Every vendor row for every product is upserted on (product_id, vendor).
 //     Vendor rows from earlier imports that this file no longer has are pruned.
+//   • Vendor Connections (add_vendor_connections.sql): rows kept current by a
+//     partner API (source_file 'api:…') are never pruned, and the database keeps
+//     their price unless this export's price date is newer. Afterwards the
+//     vendor ranking and catalog summary of those products are rebuilt with
+//     vendor_refresh_products(), so the newest price from any source wins.
 
 import { readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -473,17 +478,35 @@ for (let i = 0; i < vendorRecords.length; i += BATCH) {
 }
 process.stdout.write('\n');
 
-// 5c. Prune vendor rows this import no longer has
+// 5c. Prune vendor rows this import no longer has (never API-maintained rows)
 if (PRUNE) {
   const pruned = (await rest(
     'DELETE',
-    `product_vendor_pricing?or=(import_batch_id.is.null,import_batch_id.neq.${batchId})&select=id`,
+    `product_vendor_pricing?and=(or(import_batch_id.is.null,import_batch_id.neq.${batchId}),or(source_file.is.null,source_file.not.like.api:*))&select=id`,
     undefined,
     'return=representation',
   )) as unknown[];
   console.log(`Pruned ${pruned.length} stale vendor rows`);
   report.push(`Pruned stale vendor rows: ${pruned.length}`);
 }
+
+// 5d. Re-rank + re-summarise products that have API-maintained vendor rows
+// (the database kept those rows' newer prices during the upsert above).
+const apiProducts = new Set<string>();
+for (let from = 0; ; from += 1000) {
+  const rows = (await rest('GET', `product_vendor_pricing?source_file=like.api:*&select=product_id&order=product_id&offset=${from}&limit=1000`)) as { product_id: string }[] | null;
+  for (const r of rows ?? []) apiProducts.add(r.product_id);
+  if (!rows || rows.length < 1000) break;
+}
+const imported = new Set(idByKey.values());
+const toRefresh = [...apiProducts].filter((id) => imported.has(id));
+for (let i = 0; i < toRefresh.length; i += 200) {
+  await rest('POST', 'rpc/vendor_refresh_products', { p_ids: toRefresh.slice(i, i + 200) });
+  process.stdout.write(`Refreshed API-priced products: ${Math.min(i + 200, toRefresh.length).toLocaleString()} / ${toRefresh.length.toLocaleString()}`);
+}
+if (toRefresh.length) process.stdout.write('
+');
+report.push(`API-priced products re-ranked after import: ${toRefresh.length}`);
 
 report.push(
   `Import batch: ${batchId}`,
